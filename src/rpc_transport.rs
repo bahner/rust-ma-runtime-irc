@@ -299,33 +299,69 @@ async fn handle_rpc_message(
             // Addressable exit children (#exit-…) only answer :traverse with
             // a traverse-ctx; every address in the reply is a full DID-URL.
             let exit_fragment = format!("#{fragment}");
-            let exit_reply =
-                {
-                    let guard = root.lock().await;
-                    if guard.find_exit(&exit_fragment).is_none() {
-                        None
+            let exit_reply = {
+                let guard = root.lock().await;
+                if guard.find_exit(&exit_fragment).is_none() {
+                    None
+                } else {
+                    let payload = if verb == ":traverse" {
+                        let did = traversal_did(&term);
+                        match guard.exit_traverse(
+                            &exit_fragment,
+                            &message.from,
+                            did.as_deref(),
+                            &runtime.runtime_did,
+                        ) {
+                            Ok(reply) => encode_traverse_ok(&reply),
+                            Err(error) => encode_command_result(Err(error)),
+                        }
                     } else {
-                        let payload = if verb == ":traverse" {
-                            let did = traversal_did(&term);
-                            match guard.exit_traverse(
-                                &exit_fragment,
-                                &message.from,
-                                did.as_deref(),
-                                &runtime.runtime_did,
-                            ) {
-                                Ok(reply) => encode_traverse_ok(&reply),
-                                Err(error) => encode_command_result(Err(error)),
+                        match verb.as_str() {
+                            ":to?" => {
+                                let target = guard
+                                    .find_exit(&exit_fragment)
+                                    .map(|(_, exit)| exit.target.clone());
+                                match target {
+                                    Some(target) => {
+                                        let url = guard.room_url(&runtime.runtime_did, &target);
+                                        encode_command_result(Ok(
+                                            url.unwrap_or_else(|| "(none)".to_string())
+                                        ))
+                                    }
+                                    None => encode_command_result(Err(anyhow!("exit not found"))),
+                                }
                             }
-                        } else {
-                            encode_command_result(Err(anyhow!(
-                                "unknown exit command '{verb}' (try: :traverse)"
-                            )))
-                        };
-                        Some(payload.map(|bytes| {
+                            ":name?" | ":nick?" => {
+                                let name = guard
+                                    .find_exit(&exit_fragment)
+                                    .map(|(_, exit)| exit.name.clone());
+                                match name {
+                                    Some(name) => encode_command_result(Ok(name)),
+                                    None => encode_command_result(Err(anyhow!("exit not found"))),
+                                }
+                            }
+                            ":description?" => {
+                                let description = guard
+                                    .find_exit(&exit_fragment)
+                                    .map(|(_, exit)| format!("An exit leading {}.", exit.name));
+                                match description {
+                                    Some(description) => encode_command_result(Ok(description)),
+                                    None => encode_command_result(Err(anyhow!("exit not found"))),
+                                }
+                            }
+                            ":kind?" => encode_command_result(Ok("/ma/exit/0.0.1".to_string())),
+                            _ => encode_command_result(Err(anyhow!(
+                                "unknown exit command '{verb}' (try: :traverse, :to?)"
+                            ))),
+                        }
+                    };
+                    Some(
+                        payload.map(|bytes| {
                             (bytes, format!("{}{}", runtime.runtime_did, exit_fragment))
-                        }))
-                    }
-                };
+                        }),
+                    )
+                }
+            };
             if let Some(exit_reply) = exit_reply {
                 let (payload, from_actor) = exit_reply?;
                 send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;

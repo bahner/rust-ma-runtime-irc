@@ -536,6 +536,12 @@ impl RootActor {
                         .join("\n"))
                 }
             }
+            // Standard node getters (ma-node-v1): every node answers these
+            // read-only questions so a foreign actor can describe it.
+            "name?" => Ok(room.name().to_string()),
+            "nick?" => Ok(room.name().to_string()),
+            "description?" => Ok(room.description().to_string()),
+            "kind?" => Ok("/ma/room/0.0.1".to_string()),
             "say" => room.say(caller).map(|_| String::new()),
             "emote" => room.emote(caller).map(|_| String::new()),
             "prop" => {
