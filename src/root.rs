@@ -39,6 +39,7 @@ pub struct RoomSnapshot {
     pub owner: Option<String>,
     pub locked: Option<String>,
     pub presence: Vec<PresenceRecord>,
+    pub children: Vec<PresenceRecord>,
     pub exits: Vec<RoomExit>,
     pub rev: u64,
     /// Untrusted IRC channel occupants (the room-held fake-actor list).
@@ -309,17 +310,22 @@ impl RootActor {
     }
 
     /// Build the serialisable manifest from the current in-memory root,
-    /// keeping only rooms and their durable props/exits.
+    /// keeping rooms with their durable props/exits and admitted children.
     pub fn to_manifest(&self) -> RootManifest {
         let mut rooms = self
             .entities
             .values()
-            .map(|room| RoomManifest {
-                fragment: room.fragment.clone(),
-                label: room.label.clone(),
-                props: room.props.clone(),
-                exits: room.exits.clone(),
-                irc: room.irc.clone(),
+            .map(|room| {
+                let mut children = room.children.values().cloned().collect::<Vec<_>>();
+                children.sort_by(|left, right| left.did.cmp(&right.did));
+                RoomManifest {
+                    fragment: room.fragment.clone(),
+                    label: room.label.clone(),
+                    props: room.props.clone(),
+                    exits: room.exits.clone(),
+                    irc: room.irc.clone(),
+                    children,
+                }
             })
             .collect::<Vec<_>>();
         // Deterministic ordering so an unchanged root keeps a stable CID.
@@ -1299,6 +1305,11 @@ impl RootActor {
             owner: room.owner().map(str::to_string),
             locked: room.get_prop("locked").map(str::to_string),
             presence: room.presence.values().cloned().collect(),
+            children: {
+                let mut children = room.children.values().cloned().collect::<Vec<_>>();
+                children.sort_by(|left, right| left.did.cmp(&right.did));
+                children
+            },
             exits: room.exits.clone(),
             rev: room.room_rev,
             irc_occupants: room.irc_occupant_nicks(),

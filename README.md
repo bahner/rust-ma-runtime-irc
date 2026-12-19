@@ -64,7 +64,9 @@ The HTTP endpoint includes permissive CORS headers (`OPTIONS`, `GET`, `POST`) so
   - `allow_dids: []`
   - `deny_dids: []`
 - Rooms store props (`name`, `description`, `owner`, `locked`, …) plus `exits`,
-  presence, and an optional IRC binding.
+  presence, and an optional IRC binding. They also accept movable children
+  (things, containers, agents, triggers) via `:drop`/`:parent`, keep them in
+  `:look` / `:things?`, and persist them in the root manifest.
 
 House (`#house`), destination redirects, and passage recovery records
 (`:traversal?` / `:resume`) are not implemented yet. This is a bootstrap

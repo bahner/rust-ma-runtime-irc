@@ -426,6 +426,42 @@ async fn handle_rpc_message(
                 return Ok(());
             }
 
+            // Room `:drop` capacity/presence pre-check before the avatar tells
+            // the item to reparent itself into this room.
+            if verb == ":drop" {
+                let target = raw_text(&raw_args, 0).unwrap_or_default();
+                let payload = {
+                    let mut guard = root.lock().await;
+                    match guard.entity_mut(&room_fragment) {
+                        None => error_tuple("entity not found")?,
+                        Some(room) => {
+                            if !target.starts_with("did:") {
+                                error_tuple("usage: :drop <item-did-url>")?
+                            } else {
+                                match room.can_drop(&message.from) {
+                                    Ok(()) => encode_cbor(&ctext(":ok"))?,
+                                    Err(error) => error_tuple(error.to_string())?,
+                                }
+                            }
+                        }
+                    }
+                };
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            // Child parent handshake: a thing/container announces this room as
+            // its parent after `:set-parent`, or announces a new parent when
+            // it leaves. The room admits or forgets the child and answers with
+            // the `:child` acknowledgement that commits the move.
+            if verb == ":parent" {
+                let payload =
+                    handle_room_parent_message(runtime, root, &room_fragment, message, &raw_args)
+                        .await?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
             // Standard room entry handshake.
             if verb == ":enter" {
                 // A bytes argument is a passage approval; anything else is a
@@ -536,11 +572,23 @@ async fn handle_rpc_message(
                     match guard.room_snapshot(&room_fragment) {
                         Some(snapshot) => {
                             let actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                            let is_people = matches!(verb.as_str(), ":who?" | ":occupants?");
                             let entries = snapshot
                                 .presence
                                 .iter()
                                 .filter(|presence| presence.visible)
                                 .map(|presence| child_ctx_for_presence(&actor, presence, None))
+                                .chain(
+                                    snapshot
+                                        .children
+                                        .iter()
+                                        .filter(|child| child.visible)
+                                        .filter(|child| {
+                                            !is_people
+                                                || matches!(child.kind.as_str(), "agent" | "h00man")
+                                        })
+                                        .map(|child| child_ctx_for_presence(&actor, child, None)),
+                                )
                                 .collect::<Vec<_>>();
                             ok_tuple(CborValue::Array(entries))
                         }
@@ -599,10 +647,11 @@ async fn handle_rpc_message(
                                     .presence
                                     .iter()
                                     .filter(|presence| presence.visible)
-                                    .map(|presence| {
+                                    .chain(snapshot.children.iter().filter(|child| child.visible))
+                                    .map(|child| {
                                         (
-                                            ctext(&presence.did),
-                                            child_ctx_for_presence(&actor, presence, None),
+                                            ctext(&child.did),
+                                            child_ctx_for_presence(&actor, child, None),
                                         )
                                     })
                                     .collect::<Vec<_>>();
@@ -1196,11 +1245,7 @@ fn encode_traverse_ok(reply: &TraverseReply) -> Result<Vec<u8>> {
     ]))
 }
 
-fn encode_room_ctx(
-    runtime_did: &str,
-    _root: &RootActor,
-    snapshot: &RoomSnapshot,
-) -> Result<Vec<u8>> {
+fn room_ctx_map(runtime_did: &str, snapshot: &RoomSnapshot) -> CborValue {
     let room_actor = room_actor_url(runtime_did, &snapshot.fragment);
 
     let mut children: Vec<(CborValue, CborValue)> = Vec::new();
@@ -1211,6 +1256,15 @@ fn encode_room_ctx(
         children.push((
             ctext(&presence.did),
             child_ctx_for_presence(&room_actor, presence, None),
+        ));
+    }
+    for child in &snapshot.children {
+        if !child.visible || snapshot.presence.iter().any(|entry| entry.did == child.did) {
+            continue;
+        }
+        children.push((
+            ctext(&child.did),
+            child_ctx_for_presence(&room_actor, child, None),
         ));
     }
     let mut exits: Vec<(CborValue, CborValue)> = Vec::new();
@@ -1234,7 +1288,168 @@ fn encode_room_ctx(
     if let Some(owner) = &snapshot.owner {
         fields.push(("owner", ctext(owner)));
     }
-    ok_tuple(ctx_map(fields))
+    ctx_map(fields)
+}
+
+fn encode_room_ctx(
+    runtime_did: &str,
+    _root: &RootActor,
+    snapshot: &RoomSnapshot,
+) -> Result<Vec<u8>> {
+    ok_tuple(room_ctx_map(runtime_did, snapshot))
+}
+
+fn same_actor_ref(runtime_did: &str, left: &str, right: &str) -> bool {
+    let canonical = |actor: &str| {
+        if actor.starts_with('#') {
+            format!("{runtime_did}{actor}")
+        } else {
+            actor.to_string()
+        }
+    };
+    !left.is_empty() && canonical(left) == canonical(right)
+}
+
+/// Handle a child's `:parent` announcement for a room: admit it when this room
+/// is the named parent, otherwise forget it as a departing child. The room's
+/// `:child` acknowledgement is what lets the child commit the reparent.
+async fn handle_room_parent_message(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    room_fragment: &str,
+    message: &Message,
+    raw_args: &[CborValue],
+) -> Result<Vec<u8>> {
+    let Some(ctx) = raw_arg(raw_args, 0) else {
+        return error_tuple("usage: :parent [ctx]");
+    };
+    if !matches!(ctx, CborValue::Map(_)) {
+        return error_tuple("parent ctx must be a map");
+    }
+    let actor = text_field(ctx, "actor")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !actor.starts_with("did:") || !same_actor_ref(&runtime.runtime_did, &actor, &message.from) {
+        return error_tuple("parent ctx actor must match sender");
+    }
+    // A bare avatar DID is a valid parent (a held item's parent has no
+    // fragment), so only reject a non-empty value that is not a DID at all.
+    let parent = text_field(ctx, "parent")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !parent.is_empty() && !parent.starts_with("did:") {
+        return error_tuple("parent ctx parent must be a DID-URL");
+    }
+    let room_actor = room_actor_url(&runtime.runtime_did, room_fragment);
+
+    if parent == room_actor {
+        let kind = text_field(ctx, "kind")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let protocol = text_field(ctx, "protocol")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let name = text_field(ctx, "name")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let nick = text_field(ctx, "nick")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let description = text_field(ctx, "description")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if kind.is_empty()
+            || protocol.is_empty()
+            || name.is_empty()
+            || nick.is_empty()
+            || description.is_empty()
+        {
+            return error_tuple(
+                "child ctx must include actor, parent, kind, protocol, name, nick, description",
+            );
+        }
+        let visible = text_field(ctx, "visible")
+            .map(|value| value != "false")
+            .unwrap_or(true);
+        let rev = u64_field(ctx, "rev").unwrap_or(0);
+        let record = PresenceRecord {
+            did: actor.clone(),
+            ctx: nick.clone(),
+            kind,
+            protocol,
+            name,
+            nick,
+            description,
+            rev,
+            visible,
+        };
+        let (stored, changed, recipients, snapshot) = {
+            let mut guard = root.lock().await;
+            let Some(room) = guard.entity_mut(room_fragment) else {
+                return error_tuple("entity not found");
+            };
+            let (stored, changed) = match room.admit_child(record) {
+                Ok(admitted) => admitted,
+                Err(error) => return error_tuple(error.to_string()),
+            };
+            let recipients = room.presence.values().cloned().collect::<Vec<_>>();
+            let snapshot = guard.room_snapshot(room_fragment);
+            (stored, changed, recipients, snapshot)
+        };
+        let child_ctx = child_ctx_for_presence(&room_actor, &stored, None);
+        let mut ack_ctx = child_ctx.clone();
+        if let Some(snapshot) = &snapshot {
+            map_insert(
+                &mut ack_ctx,
+                "parent-ctx",
+                room_ctx_map(&runtime.runtime_did, snapshot),
+            );
+        }
+        if let Err(error) =
+            send_unsolicited_term(runtime, &room_actor, &actor, &term(":child", vec![ack_ctx]))
+                .await
+        {
+            warn!(error = %error, child = %actor, "failed to send :child acknowledgement");
+        }
+        if changed {
+            broadcast_terms(
+                runtime,
+                &room_actor,
+                &recipients,
+                &[event_term(":child-ctx", child_ctx, None)],
+            )
+            .await;
+        }
+        return encode_cbor(&ctext(":ok"));
+    }
+
+    let (removed, recipients) = {
+        let mut guard = root.lock().await;
+        let Some(room) = guard.entity_mut(room_fragment) else {
+            return error_tuple("entity not found");
+        };
+        let removed = room.remove_child(&actor);
+        let recipients = room.presence.values().cloned().collect::<Vec<_>>();
+        (removed, recipients)
+    };
+    if let Some(removed) = removed {
+        let child_ctx = child_ctx_for_presence(&room_actor, &removed, None);
+        broadcast_terms(
+            runtime,
+            &room_actor,
+            &recipients,
+            &[event_term(":leave", child_ctx, None)],
+        )
+        .await;
+    }
+    encode_cbor(&ctext(":ok"))
 }
 
 pub(crate) fn room_actor_url(runtime_did: &str, fragment: &str) -> String {
@@ -2586,6 +2801,40 @@ mod tests {
         ];
         assert_eq!(raw_text_rest(&args, 1), "Bahners testing channel.");
         assert_eq!(raw_text_rest(&args[..1], 1), "");
+    }
+
+    #[test]
+    fn room_ctx_lists_admitted_children_beside_occupants() {
+        let snapshot = RoomSnapshot {
+            fragment: "#room-a".to_string(),
+            label: "lounge".to_string(),
+            name: "lounge".to_string(),
+            description: String::new(),
+            owner: None,
+            locked: None,
+            presence: vec![PresenceRecord::h00man("did:ma:alice", "Alice", 1)],
+            children: vec![PresenceRecord {
+                did: "did:ma:other#vadsaek".to_string(),
+                ctx: "Vadsæk".to_string(),
+                kind: "container".to_string(),
+                protocol: "/ma/container/0.0.1".to_string(),
+                name: "Vadsæk".to_string(),
+                nick: "Vadsæk".to_string(),
+                description: "A bag".to_string(),
+                rev: 3,
+                visible: true,
+            }],
+            exits: Vec::new(),
+            rev: 4,
+            irc_occupants: Vec::new(),
+        };
+        let ctx = room_ctx_map("did:ma:runtime", &snapshot);
+        let children = map_get(&ctx, "children").expect("children map");
+        let item = map_get(children, "did:ma:other#vadsaek").expect("child entry");
+        assert_eq!(text_field(item, "kind"), Some("container"));
+        assert_eq!(text_field(item, "parent"), Some("did:ma:runtime#room-a"));
+        assert_eq!(text_field(item, "nick"), Some("Vadsæk"));
+        assert_eq!(u64_field(item, "rev"), Some(3));
     }
 
     #[test]

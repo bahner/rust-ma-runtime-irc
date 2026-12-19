@@ -70,7 +70,7 @@ impl ChannelEntryPolicy {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresenceRecord {
     pub did: String,
     /// Legacy ctx word (usually the presented nick).
@@ -754,8 +754,9 @@ pub struct RoomCtxView<'a> {
 }
 
 /// Durable per-room state persisted in the root manifest: the room's
-/// identity, props, exits, and IRC binding. Transient state (presence, active
-/// IRC sessions, channel occupants) is deliberately excluded.
+/// identity, props, exits, IRC binding, and admitted child actors. Transient
+/// state (presence, active IRC sessions, channel occupants) is deliberately
+/// excluded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomManifest {
     pub fragment: String,
@@ -764,6 +765,8 @@ pub struct RoomManifest {
     pub exits: Vec<RoomExit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub irc: Option<IrcBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<PresenceRecord>,
 }
 
 #[derive(Debug)]
@@ -787,6 +790,10 @@ pub struct RoomActor {
     pub irc_occupants: HashMap<String, String>,
     pub policy: ChannelEntryPolicy,
     pub presence: HashMap<String, PresenceRecord>,
+    /// Admitted child actors (things, containers, agents, triggers), keyed by
+    /// actor DID-URL. These are the room's movable children; human presence
+    /// stays in `presence` because it drives IRC and occupancy views.
+    pub children: HashMap<String, PresenceRecord>,
     /// Monotone revision of the published room ctx.
     pub room_rev: u64,
     /// Destination idempotency cache: `(intent issuer, traverseId)` → child ctx.
@@ -817,6 +824,7 @@ impl RoomActor {
             irc_occupants: HashMap::new(),
             policy,
             presence: HashMap::new(),
+            children: HashMap::new(),
             room_rev: 0,
             traversal_commits: HashMap::new(),
             consumed_nonces: HashSet::new(),
@@ -847,6 +855,7 @@ impl RoomActor {
             irc_occupants: HashMap::new(),
             policy,
             presence: HashMap::new(),
+            children: HashMap::new(),
             room_rev: 0,
             traversal_commits: HashMap::new(),
             consumed_nonces: HashSet::new(),
@@ -869,6 +878,11 @@ impl RoomActor {
             irc_occupants: HashMap::new(),
             policy: ChannelEntryPolicy::open(),
             presence: HashMap::new(),
+            children: manifest
+                .children
+                .into_iter()
+                .map(|child| (child.did.clone(), child))
+                .collect(),
             room_rev: 0,
             traversal_commits: HashMap::new(),
             consumed_nonces: HashSet::new(),
@@ -1072,6 +1086,72 @@ impl RoomActor {
         }
     }
 
+    /// Kinds a room admits as movable children (thing/container/agent) plus
+    /// the non-movable trigger a room may host.
+    fn room_child_kind_allowed(kind: &str) -> bool {
+        matches!(kind, "thing" | "container" | "agent" | "trigger")
+    }
+
+    fn max_children(&self) -> usize {
+        self.get_prop("max-children")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(20)
+    }
+
+    pub fn children_count(&self) -> usize {
+        self.presence.len() + self.children.len()
+    }
+
+    /// Pre-check before an avatar sends `:set-parent` to the room: the caller
+    /// must be present and the room must have capacity.
+    pub fn can_drop(&self, did: &str) -> Result<()> {
+        self.require_present(did)?;
+        if self.children_count() >= self.max_children() {
+            return Err(anyhow!("room is full"));
+        }
+        Ok(())
+    }
+
+    /// Admit or refresh a child's ctx record. The child's own `rev` is
+    /// preserved because container/thing kinds reject a stale `:child` ack.
+    /// Returns the stored record and whether anything changed.
+    pub fn admit_child(&mut self, mut record: PresenceRecord) -> Result<(PresenceRecord, bool)> {
+        if !Self::room_child_kind_allowed(&record.kind) {
+            return Err(anyhow!(
+                "room admits only thing, container, agent, or trigger children"
+            ));
+        }
+        if let Some(previous) = self.children.get(&record.did).cloned() {
+            if previous == record {
+                return Ok((previous, false));
+            }
+            if record.rev == 0 {
+                record.rev = previous.rev.saturating_add(1);
+            }
+            self.children.insert(record.did.clone(), record.clone());
+            self.room_rev = self.room_rev.saturating_add(1);
+            return Ok((record, true));
+        }
+        if self.children_count() >= self.max_children() {
+            return Err(anyhow!("room is full"));
+        }
+        if record.rev == 0 {
+            record.rev = 1;
+        }
+        self.children.insert(record.did.clone(), record.clone());
+        self.room_rev = self.room_rev.saturating_add(1);
+        Ok((record, true))
+    }
+
+    /// Remove a child that moved away or announced an empty departure parent.
+    pub fn remove_child(&mut self, did: &str) -> Option<PresenceRecord> {
+        let removed = self.children.remove(did);
+        if removed.is_some() {
+            self.room_rev = self.room_rev.saturating_add(1);
+        }
+        removed
+    }
+
     fn require_present(&self, did: &str) -> Result<()> {
         if !self.presence.contains_key(did) {
             return Err(anyhow!("sender is not in the room"));
@@ -1249,6 +1329,36 @@ mod tests {
             desired_irc_nick(Some("{\"kind\":\"h00man\"}"), "did:ma:abc123"),
             did_nick
         );
+    }
+
+    #[test]
+    fn room_admits_and_removes_child_records() {
+        let mut room = RoomActor::new("#room-a", "lounge", ChannelEntryPolicy::open());
+        room.enter_record("did:ma:alice", "Alice").expect("enter");
+        room.can_drop("did:ma:alice").expect("can drop");
+
+        let record = PresenceRecord {
+            did: "did:ma:world#vadsaek".to_string(),
+            ctx: "Vadsæk".to_string(),
+            kind: "container".to_string(),
+            protocol: "/ma/container/0.0.1".to_string(),
+            name: "Vadsæk".to_string(),
+            nick: "Vadsæk".to_string(),
+            description: "A bag".to_string(),
+            rev: 42,
+            visible: true,
+        };
+        let (stored, changed) = room.admit_child(record.clone()).expect("admit");
+        assert!(changed);
+        assert_eq!(stored.rev, 42, "the child's own revision is echoed back");
+        assert_eq!(room.children_count(), 2);
+
+        let (_, changed) = room.admit_child(record).expect("idempotent admit");
+        assert!(!changed, "an unchanged announcement is a no-op");
+
+        let removed = room.remove_child("did:ma:world#vadsaek");
+        assert!(removed.is_some());
+        assert!(room.children.is_empty());
     }
 
     #[test]

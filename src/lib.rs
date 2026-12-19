@@ -155,6 +155,51 @@ acl_file: transport.acl.yaml
     }
 
     #[test]
+    fn room_children_survive_manifest_roundtrip_and_fill_look_snapshot() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.concourse_command(owner, "dig north to lounge")
+            .expect("dig lounge");
+        root.enter_entity(owner, "lounge", "{}")
+            .expect("enter lounge");
+        {
+            let lounge = root.entity_mut("lounge").expect("lounge");
+            lounge
+                .can_drop(owner)
+                .expect("owner present, room has room");
+            lounge
+                .admit_child(crate::channel::PresenceRecord {
+                    did: "did:ma:other#vadsaek".to_string(),
+                    ctx: "Vadsæk".to_string(),
+                    kind: "container".to_string(),
+                    protocol: "/ma/container/0.0.1".to_string(),
+                    name: "Vadsæk".to_string(),
+                    nick: "Vadsæk".to_string(),
+                    description: "An old blue bag".to_string(),
+                    rev: 7,
+                    visible: true,
+                })
+                .expect("admit dropped container");
+        }
+
+        let snapshot = root.room_snapshot("lounge").expect("lounge snapshot");
+        assert_eq!(snapshot.children.len(), 1);
+        assert_eq!(snapshot.children[0].did, "did:ma:other#vadsaek");
+
+        let manifest = root.to_manifest();
+        let json = serde_json::to_string(&manifest).expect("serialise manifest");
+        let decoded: RootManifest = serde_json::from_str(&json).expect("deserialise manifest");
+        let restored = RootActor::from_manifest(decoded, [owner.to_string()]);
+        let restored_snapshot = restored
+            .room_snapshot("lounge")
+            .expect("restored lounge snapshot");
+        assert_eq!(restored_snapshot.children.len(), 1);
+        assert_eq!(restored_snapshot.children[0].nick, "Vadsæk");
+        assert_eq!(restored_snapshot.children[0].rev, 7);
+    }
+
+    #[test]
     fn auto_connect_room_restores_as_active_and_disconnect_clears_it() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
@@ -903,6 +948,7 @@ acl_file: transport.acl.yaml
                         fragment: "#exit-legacy".to_string(),
                     }],
                     irc: None,
+                    children: Vec::new(),
                 },
                 RoomManifest {
                     fragment: "#room-garden".to_string(),
@@ -915,6 +961,7 @@ acl_file: transport.acl.yaml
                     .collect(),
                     exits: Vec::new(),
                     irc: None,
+                    children: Vec::new(),
                 },
             ],
             passages: Vec::new(),
