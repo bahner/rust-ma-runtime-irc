@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use ma_core::config::Config;
 use noyalib::compat::serde_yaml;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{info, warn};
 
 use crate::root::{RootActor, RootManifest};
@@ -91,16 +91,28 @@ pub fn spawn_periodic_root_publish(
     shared_config: Arc<Mutex<Config>>,
     root: Arc<Mutex<RootActor>>,
     interval: Duration,
-) {
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                result = shutdown.changed() => {
+                    if result.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if *shutdown.borrow() {
+                break;
+            }
             let mut config = shared_config.lock().await;
             match publish_and_persist_root(&mut config, &root).await {
                 Ok(cid) => info!(root_cid = %cid, "root manifest published"),
                 Err(error) => warn!(error = %error, "periodic root manifest publish failed"),
             }
         }
-    });
+    })
 }

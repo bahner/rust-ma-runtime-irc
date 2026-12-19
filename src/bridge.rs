@@ -275,14 +275,14 @@ impl RoomBridge {
             let Some(room) = guard.entity_mut(&self.room_fragment) else {
                 return;
             };
-            let Some(nick) = room.irc_mirror_nick(did).map(str::to_string) else {
+            if !room.irc_has_mirror(did) {
                 return;
-            };
+            }
             let Some(record) = room.presence.get(did).cloned() else {
                 return;
             };
             let room_actor = room_actor_url(&self.runtime.runtime_did, &self.room_fragment);
-            let ctx = child_ctx_for_presence(&room_actor, &record, Some(&nick));
+            let ctx = room_echo_ctx(&room_actor, &record);
             (
                 vec![event_term(verb, ctx, Some(text))],
                 room.presence
@@ -472,5 +472,25 @@ impl RoomBridge {
                 room.unregister_irc_mirror(&did);
             }
         }
+    }
+}
+
+/// The room-facing ctx for a speaker: always the ma presence identity, even
+/// when the IRC channel forced a suffixed nick such as `bahner_`.
+fn room_echo_ctx(room_actor: &str, record: &PresenceRecord) -> ciborium::Value {
+    child_ctx_for_presence(room_actor, record, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::text_field;
+
+    #[test]
+    fn room_echo_keeps_the_ma_presence_nick() {
+        let presence = PresenceRecord::h00man("did:ma:bahner", "bahner", 1);
+        let ctx = room_echo_ctx("did:ma:runtime#room-x", &presence);
+        assert_eq!(text_field(&ctx, "nick"), Some("bahner"));
+        assert_eq!(text_field(&ctx, "name"), Some("bahner"));
     }
 }

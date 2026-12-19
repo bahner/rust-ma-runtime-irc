@@ -9,7 +9,7 @@ use ma_core::{
     decode_content, new_ma_endpoint, Did, DidDocumentResolver, Inbox, MaEndpoint, Message,
     SigningKey, CONTENT_TYPE_TERM, INBOX_PROTOCOL_ID, IPFS_PROTOCOL_ID, MESSAGE_TYPE_MESSAGE,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::bridge::{spawn_room_bridge, BridgeMessage};
@@ -19,7 +19,8 @@ use crate::root::{RoomSnapshot, RootActor, TraverseReply};
 
 #[derive(Clone)]
 pub struct RpcRuntime {
-    pub endpoint: Arc<dyn MaEndpoint>,
+    pub endpoint: Arc<tokio::sync::RwLock<Option<Box<dyn MaEndpoint>>>>,
+    pub endpoint_id: String,
     pub rpc_inbox: Inbox<Message>,
     pub ipfs_inbox: Inbox<Message>,
     pub resolver: Arc<dyn DidDocumentResolver>,
@@ -31,11 +32,46 @@ pub struct RpcRuntime {
 
 impl RpcRuntime {
     pub fn services(&self) -> Vec<String> {
-        let endpoint_id = self.endpoint.id();
+        let endpoint_id = &self.endpoint_id;
         vec![
             format!("/iroh/{endpoint_id}{INBOX_PROTOCOL_ID}"),
             format!("/iroh/{endpoint_id}{IPFS_PROTOCOL_ID}"),
         ]
+    }
+
+    async fn send_message_to(&self, to_actor: &str, message: &Message) -> Result<()> {
+        let guard = self.endpoint.read().await;
+        let endpoint = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("transport endpoint is closed"))?;
+        let mut outbox = endpoint
+            .outbox(self.resolver.as_ref(), to_actor, INBOX_PROTOCOL_ID)
+            .await?;
+        outbox.send(message).await?;
+        Ok(())
+    }
+
+    /// Gracefully close all IRC bridges, waiting for their IRC sessions to quit.
+    pub async fn stop_all_irc_bridges(&self) {
+        let senders: Vec<mpsc::Sender<BridgeMessage>> = {
+            let mut registry = self.irc_bridges.lock().await;
+            registry.drain().map(|(_, sender)| sender).collect()
+        };
+        for sender in &senders {
+            let _ = sender.send(BridgeMessage::Stop).await;
+        }
+        for sender in senders {
+            let _ = sender.closed().await;
+        }
+    }
+
+    /// Gracefully close the transport endpoint, sending connection close
+    /// notifications to peers instead of dropping the iroh endpoint.
+    pub async fn close_endpoint(&self) {
+        let mut guard = self.endpoint.write().await;
+        if let Some(mut endpoint) = guard.take() {
+            endpoint.close().await;
+        }
     }
 }
 
@@ -56,12 +92,14 @@ pub async fn init_rpc_runtime(
     )
     .await
     .context("starting iroh endpoint")?;
+    let endpoint_id = endpoint.id();
     let rpc_inbox = endpoint.service(INBOX_PROTOCOL_ID);
     let ipfs_inbox = endpoint.service(IPFS_PROTOCOL_ID);
-    let endpoint: Arc<dyn MaEndpoint> = Arc::from(endpoint);
+    let endpoint = Arc::new(tokio::sync::RwLock::new(Some(endpoint)));
 
     Ok(RpcRuntime {
         endpoint,
+        endpoint_id,
         rpc_inbox,
         ipfs_inbox,
         resolver,
@@ -75,9 +113,13 @@ pub async fn init_rpc_runtime(
 pub async fn run_rpc_loop(
     runtime: RpcRuntime,
     root: Arc<tokio::sync::Mutex<RootActor>>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     info!(did = %runtime.runtime_did, "rpc loop started");
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let now = now_secs();
         // Keep the IPFS service drained so it stays healthy even before a full handler exists.
         runtime.ipfs_inbox.drain(now);
@@ -99,8 +141,17 @@ pub async fn run_rpc_loop(
                 warn!(error = %error, from = %message.from, id = %message.id, "rpc handler error");
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::select! {
+            result = shutdown.changed() => {
+                if result.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
     }
+    info!(did = %runtime.runtime_did, "rpc loop stopped");
+    Ok(())
 }
 
 /// Deliver a reply to its waiting requester, or return a message that should
@@ -1279,12 +1330,10 @@ async fn send_reply(
         message_type = MESSAGE_TYPE_MESSAGE,
         "sending reply"
     );
-    let mut outbox = runtime
-        .endpoint
-        .outbox(runtime.resolver.as_ref(), to_actor, INBOX_PROTOCOL_ID)
+    runtime
+        .send_message_to(to_actor, &reply)
         .await
-        .context("opening reply outbox")?;
-    outbox.send(&reply).await.context("sending RPC reply")
+        .context("sending RPC reply")
 }
 
 /// Get (creating if needed) the bridge command channel for an IRC-bound room.
@@ -1417,13 +1466,8 @@ pub(crate) async fn send_unsolicited_term(
         &runtime.signing_key,
     )
     .context("building unsolicited RPC message")?;
-    let mut outbox = runtime
-        .endpoint
-        .outbox(runtime.resolver.as_ref(), to_actor, INBOX_PROTOCOL_ID)
-        .await
-        .context("opening event outbox")?;
-    outbox
-        .send(&message)
+    runtime
+        .send_message_to(to_actor, &message)
         .await
         .context("sending unsolicited term")
 }
@@ -1507,13 +1551,8 @@ async fn send_term(
     )
     .context("building protocol message")?;
     let id = message.id.clone();
-    let mut outbox = runtime
-        .endpoint
-        .outbox(runtime.resolver.as_ref(), to_actor, INBOX_PROTOCOL_ID)
-        .await
-        .context("opening protocol outbox")?;
-    outbox
-        .send(&message)
+    runtime
+        .send_message_to(to_actor, &message)
         .await
         .context("sending protocol message")?;
     Ok(id)
@@ -1543,12 +1582,7 @@ async fn send_term_with_reply(
         .lock()
         .await
         .insert(id.clone(), sender);
-    let mut outbox = runtime
-        .endpoint
-        .outbox(runtime.resolver.as_ref(), to_actor, INBOX_PROTOCOL_ID)
-        .await
-        .context("opening request outbox")?;
-    if let Err(error) = outbox.send(&message).await {
+    if let Err(error) = runtime.send_message_to(to_actor, &message).await {
         runtime.pending_replies.lock().await.remove(&id);
         return Err(error).context("sending request message");
     }
@@ -1788,6 +1822,15 @@ async fn source_room_leave_approval(
         }
     }
     room.leave(&intent.did);
+    room.unregister_irc_mirror(&intent.did);
+    let traveller = intent.did.clone();
+    drop(guard);
+    let bridge = runtime.irc_bridges.lock().await.get(room_fragment).cloned();
+    if let Some(sender) = bridge {
+        let _ = sender
+            .send(BridgeMessage::LeaveActor { did: traveller })
+            .await;
+    }
     encode_cbor(&ctext(":ok"))
 }
 

@@ -13,7 +13,7 @@ use ma_irc::did_publish::publish_runtime_did_document;
 use ma_irc::root_publish::{
     publish_and_persist_root, restore_root, root_publish_interval, spawn_periodic_root_publish,
 };
-use ma_irc::rpc_transport::{init_rpc_runtime, run_rpc_loop};
+use ma_irc::rpc_transport::{init_rpc_runtime, run_rpc_loop, RpcRuntime};
 use ma_irc::status::{run_status_server, RuntimeState, StatusConfig};
 
 const MA_DEFAULT_SLUG: &str = "irc";
@@ -90,6 +90,19 @@ async fn main() -> Result<()> {
     let rpc_runtime = init_rpc_runtime(&runtime_did, &bundle, resolver)
         .await
         .with_context(|| "initialising rpc transport runtime")?;
+    let result = run_runtime(cli, config, cfg, bundle, runtime_did, rpc_runtime.clone()).await;
+    rpc_runtime.close_endpoint().await;
+    result
+}
+
+async fn run_runtime(
+    cli: Cli,
+    config: Config,
+    cfg: RuntimeConfig,
+    bundle: SecretBundle,
+    runtime_did: String,
+    rpc_runtime: RpcRuntime,
+) -> Result<()> {
     let advertised_services = rpc_runtime.services();
     info!(services = ?advertised_services, "startup publish services resolved");
 
@@ -122,15 +135,19 @@ async fn main() -> Result<()> {
         root: Arc::new(Mutex::new(root)),
     };
 
-    {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let rpc_handle = {
         let root_for_rpc = state.root.clone();
         let rpc_runtime_for_task = rpc_runtime.clone();
+        let shutdown_for_rpc = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(error) = run_rpc_loop(rpc_runtime_for_task, root_for_rpc).await {
+            if let Err(error) =
+                run_rpc_loop(rpc_runtime_for_task, root_for_rpc, shutdown_for_rpc).await
+            {
                 error!(error = %error, "rpc loop terminated");
             }
-        });
-    }
+        })
+    };
 
     if let Some(acl_file) = cfg.acl_file.as_deref() {
         let acl = load_transport_acl(acl_file)?;
@@ -150,12 +167,22 @@ async fn main() -> Result<()> {
 
     if cli.no_status_server {
         warn!("status server disabled by --no-status-server");
+        let _ = shutdown_tx.send(true);
+        if let Err(error) = rpc_handle.await {
+            warn!(error = %error, "rpc loop task failed to join");
+        }
+        rpc_runtime.stop_all_irc_bridges().await;
         return Ok(());
     }
 
     let interval = root_publish_interval(&config);
     let shared_config = Arc::new(Mutex::new(config));
-    spawn_periodic_root_publish(shared_config.clone(), state.root.clone(), interval);
+    let publisher_handle = spawn_periodic_root_publish(
+        shared_config.clone(),
+        state.root.clone(),
+        interval,
+        shutdown_rx.clone(),
+    );
 
     let status_cfg = StatusConfig {
         bind: cfg.status_bind,
@@ -163,18 +190,33 @@ async fn main() -> Result<()> {
         slug: cfg.slug,
     };
 
-    tokio::select! {
-        result = run_status_server(status_cfg, state.clone()) => result?,
-        _ = shutdown_signal() => {
-            info!("shutting down; publishing final root manifest");
-            let mut config = shared_config.lock().await;
-            if let Err(error) = publish_and_persist_root(&mut config, &state.root).await {
-                error!(error = %error, "final root manifest publish failed");
-            }
-        }
+    let status_result = tokio::select! {
+        result = run_status_server(status_cfg, state.clone()) => Some(result),
+        _ = shutdown_signal() => None,
+    };
+    if let Some(Err(error)) = &status_result {
+        error!(error = %error, "status server terminated with error");
     }
 
-    Ok(())
+    info!("shutting down; publishing final root manifest");
+    let _ = shutdown_tx.send(true);
+    if let Err(error) = rpc_handle.await {
+        warn!(error = %error, "rpc loop task failed to join");
+    }
+    rpc_runtime.stop_all_irc_bridges().await;
+    if let Err(error) = publisher_handle.await {
+        warn!(error = %error, "root publisher task failed to join");
+    }
+
+    let mut config = shared_config.lock().await;
+    if let Err(error) = publish_and_persist_root(&mut config, &state.root).await {
+        error!(error = %error, "final root manifest publish failed");
+    }
+
+    match status_result {
+        Some(result) => result,
+        None => Ok(()),
+    }
 }
 
 async fn shutdown_signal() {
