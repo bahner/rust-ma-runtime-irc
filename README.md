@@ -34,14 +34,29 @@ The HTTP endpoint includes permissive CORS headers (`OPTIONS`, `GET`, `POST`) so
 
 ## Scope in this prototype
 
+- Speaks the lambda-ma world profile for `#root`, rooms, and passages:
+  - `#root` answers `:ctx?` with the runtime ctx (`runtime`, `root`, `rev`,
+    `entrance`), `:register`, `:enter <entry-ctx>` → `[:entrance, <room>]` or
+    `[:deny, reason]`, and `:prop start <did-url>`.
+  - Rooms keep one authoritative `children` map with `h00man` presence and
+    answer `:look` (room ctx with `children` and `exits`), direct `:enter`,
+    `:leave`, `:prop`, `:owner`/`:owner?`/`:claim`, `:name?`/`:nick?`/
+    `:description?`/`:kind?`, `:who?`, `:occupants?`, `:things?`, `:exits?`,
+    `:children?`, `:say`, `:emote`, and `:narrate`.
+  - `:dig <direction> [to <room-or-room-url>] [back <direction>]` creates a
+    `#passage-…` actor and destination room, registers the room `exits` map
+    entries, and broadcasts `[:event, :dig, <child-ctx>, <direction>]`.
+  - Passages answer `:ends?`, `:endpoint`, `:lock`/`:unlock`/`:locked?`,
+    `:message`, `:look`, and `:traverse`.
+  - Attested (no-house) traversal uses ML-DSA-65 COSE_Sign1 statements for the
+    traveller intent, source attestation, passage approval, and destination
+    commit; `:enter <approval>` commits presence and returns `[:ok, <commit>]`,
+    while a verified commit causes the passage to remove the traveller from
+    the source room and relay `[:child, <ctx>, <commit>]` to them.
+  - `:exit` registers an existing passage and `:fill` removes/ends it.
 - Uses `ma-core` ACL semantics for transport-level allow/deny checks.
-- Provides native `#root` behaviour primitives in process.
-- Supports `#root:claim` semantics (`claim` in code) with first-writer ownership.
-- Creates a default `#concourse` room on startup.
-- Supports owner-gated room creation (`dig` from `#concourse` by a runtime
-  owner, and from a room by that room's owner).
-- Supports linking to an existing room in another runtime with
-  `dig <name> to <did:ma:...#fragment>`.
+- Creates a default `#concourse` room on startup and bootstraps root's `start`
+  prop to `did:ma:<runtime>#concourse` when unset.
 - Supports per-room entry policy:
   - `allow: true|false`
   - `allow_dids: []`
@@ -49,7 +64,9 @@ The HTTP endpoint includes permissive CORS headers (`OPTIONS`, `GET`, `POST`) so
 - Rooms store props (`name`, `description`, `owner`, `locked`, …) plus `exits`,
   presence, and an optional IRC binding.
 
-This is a bootstrap codebase, not yet a full IRC transport implementation.
+House (`#house`), destination redirects, and passage recovery records
+(`:traversal?` / `:resume`) are not implemented yet. This is a bootstrap
+codebase, not yet a full IRC transport implementation.
 
 ## Runtime-first workflow
 

@@ -162,13 +162,43 @@ impl ChannelEntryPolicy {
 #[derive(Debug, Clone)]
 pub struct PresenceRecord {
     pub did: String,
+    /// Legacy ctx word (usually the presented nick).
     pub ctx: String,
+    pub kind: String,
+    pub protocol: String,
+    pub name: String,
+    pub nick: String,
+    pub description: String,
+    pub rev: u64,
+    pub visible: bool,
 }
 
 impl PresenceRecord {
+    pub fn h00man(did: &str, nick: &str, rev: u64) -> Self {
+        let name = if nick.trim().is_empty() {
+            did
+        } else {
+            nick.trim()
+        };
+        Self {
+            did: did.to_string(),
+            ctx: nick.to_string(),
+            kind: "h00man".to_string(),
+            protocol: "/ma/agent/0.0.1".to_string(),
+            name: name.to_string(),
+            nick: name.to_string(),
+            description: "A direct DID presence.".to_string(),
+            rev,
+            visible: true,
+        }
+    }
+
     /// The human-readable nick this presence presents in the room: its ctx
     /// when the ctx is a plain nick word, otherwise the bare DID.
     pub fn display_nick(&self) -> &str {
+        if !self.nick.trim().is_empty() {
+            return self.nick.as_str();
+        }
         let ctx = self.ctx.trim();
         if !ctx.is_empty() && !ctx.starts_with('{') {
             ctx
@@ -839,6 +869,12 @@ pub struct RoomActor {
     pub irc_occupants: HashMap<String, String>,
     pub policy: ChannelEntryPolicy,
     pub presence: HashMap<String, PresenceRecord>,
+    /// Monotone revision of the published room ctx.
+    pub room_rev: u64,
+    /// Destination idempotency cache: `(intent issuer, traverseId)` → child ctx.
+    pub traversal_commits: HashMap<String, PresenceRecord>,
+    /// Consumed passage approval nonces.
+    pub consumed_nonces: HashSet<String>,
 }
 
 impl RoomActor {
@@ -863,6 +899,9 @@ impl RoomActor {
             irc_occupants: HashMap::new(),
             policy,
             presence: HashMap::new(),
+            room_rev: 0,
+            traversal_commits: HashMap::new(),
+            consumed_nonces: HashSet::new(),
         }
     }
 
@@ -890,6 +929,9 @@ impl RoomActor {
             irc_occupants: HashMap::new(),
             policy,
             presence: HashMap::new(),
+            room_rev: 0,
+            traversal_commits: HashMap::new(),
+            consumed_nonces: HashSet::new(),
         }
     }
 
@@ -905,6 +947,9 @@ impl RoomActor {
             irc_occupants: HashMap::new(),
             policy: ChannelEntryPolicy::open(),
             presence: HashMap::new(),
+            room_rev: 0,
+            traversal_commits: HashMap::new(),
+            consumed_nonces: HashSet::new(),
         }
     }
 
@@ -983,6 +1028,43 @@ impl RoomActor {
         Ok(())
     }
 
+    /// Register an exit pointing at a passage actor. Replaces any existing
+    /// exit with the same local name and makes the exit addressable as the
+    /// passage DID-URL on the wire.
+    pub fn set_exit(&mut self, name: &str, target: &str, passage_fragment: &str) {
+        if let Some(exit) = self.exits.iter_mut().find(|entry| entry.name == name) {
+            exit.target = target.to_string();
+            exit.fragment = passage_fragment.to_string();
+        } else {
+            self.exits.push(RoomExit {
+                fragment: passage_fragment.to_string(),
+                name: name.to_string(),
+                target: target.to_string(),
+            });
+        }
+    }
+
+    /// Add an exit only if no exit with that local name exists.
+    pub fn ensure_exit(&mut self, name: &str, target: &str, passage_fragment: &str) {
+        if !self.exits.iter().any(|entry| entry.name == name) {
+            self.exits.push(RoomExit {
+                fragment: passage_fragment.to_string(),
+                name: name.to_string(),
+                target: target.to_string(),
+            });
+        }
+    }
+
+    pub fn has_passage_exit(&self, passage_url: &str, runtime_did: &str) -> bool {
+        self.exits
+            .iter()
+            .any(|exit| format!("{runtime_did}{}", exit.fragment) == passage_url)
+    }
+
+    pub fn exit_named(&self, name: &str) -> Option<&RoomExit> {
+        self.exits.iter().find(|exit| exit.name == name)
+    }
+
     pub fn remove_exit(&mut self, name: &str) -> Result<()> {
         let before = self.exits.len();
         self.exits.retain(|entry| entry.name != name);
@@ -1006,24 +1088,63 @@ impl RoomActor {
     }
 
     pub fn enter(&mut self, did: &str, ctx: &str) -> Result<()> {
+        self.enter_record(did, ctx).map(|_| ())
+    }
+
+    /// Commit a direct presence entry. Returns the stored record and whether it
+    /// was newly created (so callers can avoid a second arrival broadcast).
+    pub fn enter_record(&mut self, did: &str, ctx: &str) -> Result<(PresenceRecord, bool)> {
         if self.is_locked() {
             return Err(anyhow!("room is locked"));
         }
-        if !self.policy.can_enter(did) {
-            return Err(anyhow!("entry denied by channel policy"));
+        if !self.policy.can_enter(did) && self.owner() != Some(did) {
+            return Err(anyhow!("entry denied by room policy"));
         }
-        self.presence.insert(
-            did.to_string(),
-            PresenceRecord {
-                did: did.to_string(),
-                ctx: ctx.to_string(),
-            },
-        );
-        Ok(())
+        if let Some(existing) = self.presence.get_mut(did) {
+            let nick = ctx.trim();
+            let mut changed = false;
+            if !nick.is_empty() && !nick.starts_with('{') && existing.ctx != ctx {
+                existing.ctx = ctx.to_string();
+                existing.name = nick.to_string();
+                existing.nick = nick.to_string();
+                changed = true;
+            }
+            if existing.rev == 0 {
+                existing.rev = 1;
+                changed = true;
+            } else if changed {
+                existing.rev = existing.rev.saturating_add(1);
+            }
+            let record = existing.clone();
+            if changed {
+                self.room_rev = self.room_rev.saturating_add(1);
+            }
+            return Ok((record, false));
+        }
+        let record = PresenceRecord::h00man(did, ctx, 1);
+        self.presence.insert(did.to_string(), record.clone());
+        self.room_rev = self.room_rev.saturating_add(1);
+        Ok((record, true))
+    }
+
+    /// Commit a passage-attested / house-vouched presence record. Bumps the
+    /// child and room revisions.
+    pub fn commit_child(&mut self, mut record: PresenceRecord) -> PresenceRecord {
+        let next_rev = self
+            .presence
+            .get(&record.did)
+            .map(|existing| existing.rev.saturating_add(1))
+            .unwrap_or(1);
+        record.rev = next_rev;
+        self.presence.insert(record.did.clone(), record.clone());
+        self.room_rev = self.room_rev.saturating_add(1);
+        record
     }
 
     pub fn leave(&mut self, did: &str) {
-        self.presence.remove(did);
+        if self.presence.remove(did).is_some() {
+            self.room_rev = self.room_rev.saturating_add(1);
+        }
     }
 
     fn require_present(&self, did: &str) -> Result<()> {
@@ -1204,15 +1325,12 @@ mod tests {
 
     #[test]
     fn presence_display_nick_falls_back_to_did_for_json_ctx() {
-        let plain = PresenceRecord {
-            did: "did:ma:abc".to_string(),
-            ctx: "fjodor".to_string(),
-        };
+        let plain = PresenceRecord::h00man("did:ma:abc", "fjodor", 1);
         assert_eq!(plain.display_nick(), "fjodor");
-        let json = PresenceRecord {
-            did: "did:ma:abc".to_string(),
-            ctx: "{}".to_string(),
-        };
+        let mut json = PresenceRecord::h00man("did:ma:abc", "", 1);
+        json.ctx = "{}".to_string();
+        json.name.clear();
+        json.nick.clear();
         assert_eq!(json.display_nick(), "did:ma:abc");
     }
 

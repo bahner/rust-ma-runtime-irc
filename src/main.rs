@@ -111,6 +111,8 @@ async fn main() -> Result<()> {
     }
 
     let mut root = restore_root(&config, cfg.owners.clone()).await?;
+    root.set_runtime_did(&runtime_did);
+    root.bootstrap_start();
     if let Some(owner) = cfg.owners.first() {
         if let Err(error) = root.claim(owner) {
             eprintln!("warning: #root claim by configured owner failed: {error}");

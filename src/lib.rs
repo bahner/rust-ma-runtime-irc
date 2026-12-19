@@ -4,6 +4,7 @@ pub mod channel;
 pub mod config;
 pub mod did_publish;
 pub mod kubo;
+pub mod protocol;
 pub mod root;
 pub mod root_publish;
 pub mod rpc_transport;
@@ -12,9 +13,11 @@ pub mod status;
 #[cfg(test)]
 mod tests {
     use crate::acl::{is_allowed, load_transport_acl_from_yaml};
-    use crate::channel::{ChannelEntryPolicy, RoomSpec};
+    use crate::channel::{ChannelEntryPolicy, RoomActor, RoomSpec};
     use crate::config::RuntimeConfig;
+    use crate::protocol::*;
     use crate::root::{DigOutcome, RootActor, RootManifest, CONCOURSE_ROOM};
+    use ma_core::{Did, SigningKey};
 
     #[test]
     fn root_claim_is_first_writer() {
@@ -618,6 +621,139 @@ acl_file: transport.acl.yaml
         assert_eq!(snapshot.exits.len(), 1);
         assert!(snapshot.exits[0].fragment.starts_with("#exit-"));
         assert!(snapshot.presence.iter().any(|p| p.did == owner));
+    }
+
+    #[test]
+    fn root_bootstrap_sets_default_entrance_and_ctx_rev() {
+        let mut root = RootActor::new(["did:ma:owner".to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.bootstrap_start();
+        assert_eq!(
+            root.start_room_url().as_deref(),
+            Some("did:ma:runtime#concourse")
+        );
+        let rev = root.root_rev();
+        root.set_root_prop("start", "did:ma:runtime#room-x");
+        assert_eq!(root.root_prop("start"), Some("did:ma:runtime#room-x"));
+        assert_eq!(root.root_rev(), rev + 1);
+        root.set_root_prop("start", "not-a-did-url");
+        assert!(root.start_room_url().is_none());
+    }
+
+    #[test]
+    fn dig_passage_builds_passage_room_and_exit_reference() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.bootstrap_start();
+
+        let outcome = root
+            .dig_passage(
+                owner,
+                CONCOURSE_ROOM,
+                &["north", "to", "garden", "back", "south"],
+            )
+            .expect("dig passage");
+        assert_eq!(outcome.direction, "north");
+        assert!(outcome.destination_url.starts_with("did:ma:runtime#room-"));
+
+        let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
+        let exit = concourse
+            .exits
+            .iter()
+            .find(|exit| exit.name == "north")
+            .expect("north exit");
+        assert!(exit.fragment.starts_with("#passage-"));
+
+        let passage = root.find_passage(&exit.fragment).expect("passage");
+        assert_eq!(passage.endpoints.len(), 2);
+        assert_eq!(passage.owner.as_deref(), Some(owner));
+        assert!(passage.initial_endpoints.contains(&outcome.destination_url));
+
+        let garden = root.room_snapshot("garden").expect("garden room");
+        assert_eq!(garden.owner.as_deref(), Some(owner));
+        let back = garden
+            .exits
+            .iter()
+            .find(|exit| exit.name == "south")
+            .expect("back exit");
+        assert_eq!(back.fragment, exit.fragment);
+    }
+
+    #[test]
+    fn room_direct_entry_is_idempotent_and_leave_removes_child() {
+        let mut room = RoomActor::new("#room-x", "room-x", ChannelEntryPolicy::open());
+        let (first, is_new) = room
+            .enter_record("did:ma:alice", "Alice")
+            .expect("direct enter");
+        assert!(is_new);
+        assert_eq!(first.kind, "h00man");
+        assert_eq!(first.rev, 1);
+        let (second, is_new_again) = room
+            .enter_record("did:ma:alice", "Alice")
+            .expect("repeat enter");
+        assert!(!is_new_again);
+        assert_eq!(second.rev, 1);
+
+        let committed = room.commit_child(first);
+        assert_eq!(committed.rev, 2);
+        room.leave("did:ma:alice");
+        assert!(!room.presence.contains_key("did:ma:alice"));
+        room.leave("did:ma:alice");
+    }
+
+    #[test]
+    fn local_cose_statements_round_trip_and_reject_tampering() {
+        let did = Did::new_url(
+            "k51qzi5uqu5dj9807pbuod1pplf0vxh8m4lfy3ewl9qbm2s8dsf9ugdf9gedhr",
+            None::<String>,
+        )
+        .expect("test did");
+        let runtime_did = did.base_id();
+        let key = SigningKey::generate(did).expect("signing key");
+        let issuer = format!("{runtime_did}#room-x");
+        let fields = ctx_map(vec![
+            ("intent", ctext("traverse")),
+            ("did", ctext("did:ma:alice")),
+            ("expiresAt", cuint(now_secs() + 60)),
+        ]);
+        let signed = sign_statement(&key, &issuer, &fields).expect("sign");
+        let (verified_issuer, payload) =
+            verify_local_statement(&signed, &key, &runtime_did).expect("verify");
+        assert_eq!(verified_issuer, issuer);
+        assert_eq!(text_field(&payload, "intent"), Some("traverse"));
+        require_unexpired(&payload).expect("fresh");
+
+        let mut tampered = signed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(verify_local_statement(&tampered, &key, &runtime_did).is_err());
+
+        let expired = ctx_map(vec![("expiresAt", cuint(1))]);
+        assert!(require_unexpired(&expired).is_err());
+    }
+
+    #[test]
+    fn root_manifest_round_trips_passages_and_root_props() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.bootstrap_start();
+        root.dig_passage(owner, CONCOURSE_ROOM, &["north", "to", "garden"])
+            .expect("dig passage");
+        let manifest = root.to_manifest();
+        assert_eq!(manifest.passages.len(), 1);
+        assert_eq!(
+            manifest.root_props.get("start").map(String::as_str),
+            Some("did:ma:runtime#concourse")
+        );
+        let mut restored = RootActor::from_manifest(manifest, [owner.to_string()]);
+        restored.set_runtime_did("did:ma:runtime");
+        assert!(restored.passages().count() == 1);
+        assert_eq!(
+            restored.start_room_url().as_deref(),
+            Some("did:ma:runtime#concourse")
+        );
     }
 
     #[test]

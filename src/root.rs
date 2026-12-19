@@ -55,6 +55,7 @@ pub struct RoomSnapshot {
     pub locked: Option<String>,
     pub presence: Vec<PresenceRecord>,
     pub exits: Vec<RoomExit>,
+    pub rev: u64,
     /// Untrusted IRC channel occupants (the room-held fake-actor list).
     pub irc_occupants: Vec<String>,
 }
@@ -76,12 +77,100 @@ pub struct RoomGraphSnapshot {
     pub rooms: Vec<RoomGraphNode>,
 }
 
+/// Durable passage state: endpoints, ownership, lock, and narration slots.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PassageManifest {
+    pub fragment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    #[serde(default)]
+    pub initial_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lock_secret: String,
+    #[serde(default)]
+    pub texts: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PassageActor {
+    pub fragment: String,
+    pub owner: Option<String>,
+    pub endpoints: Vec<String>,
+    pub initial_endpoints: Vec<String>,
+    pub lock_secret: String,
+    pub texts: HashMap<String, String>,
+}
+
+impl PassageActor {
+    pub fn new(fragment: String, owner: Option<String>, endpoints: Vec<String>) -> Self {
+        Self {
+            fragment,
+            owner,
+            initial_endpoints: endpoints.clone(),
+            endpoints,
+            lock_secret: String::new(),
+            texts: HashMap::new(),
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        !self.lock_secret.is_empty()
+    }
+
+    pub fn add_endpoint(&mut self, room: &str) {
+        if !self.endpoints.iter().any(|endpoint| endpoint == room) {
+            self.endpoints.push(room.to_string());
+        }
+    }
+
+    pub fn remove_endpoint(&mut self, room: &str) {
+        self.endpoints.retain(|endpoint| endpoint != room);
+    }
+
+    pub fn to_manifest(&self) -> PassageManifest {
+        PassageManifest {
+            fragment: self.fragment.clone(),
+            owner: self.owner.clone(),
+            endpoints: self.endpoints.clone(),
+            initial_endpoints: self.initial_endpoints.clone(),
+            lock_secret: self.lock_secret.clone(),
+            texts: self.texts.clone(),
+        }
+    }
+
+    pub fn from_manifest(manifest: PassageManifest) -> Self {
+        Self {
+            fragment: manifest.fragment,
+            owner: manifest.owner,
+            endpoints: manifest.endpoints,
+            initial_endpoints: manifest.initial_endpoints,
+            lock_secret: manifest.lock_secret,
+            texts: manifest.texts,
+        }
+    }
+}
+
+/// The result of a standard lambda-ma `dig` building a passage.
+#[derive(Debug, Clone)]
+pub struct DigPassageOutcome {
+    pub direction: String,
+    pub source_fragment: String,
+    pub destination_url: String,
+    pub message: String,
+}
+
 /// The serialisable root manifest: a single DAG-CBOR node holding every room's
-/// durable state (identity, props, exits). Transient presence, IRC sessions,
-/// root ownership, and claim state are not persisted.
+/// durable state (identity, props, exits), passages, and root props. Transient
+/// presence, IRC sessions, root ownership, and claim state are not persisted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RootManifest {
     pub rooms: Vec<RoomManifest>,
+    #[serde(default)]
+    pub passages: Vec<PassageManifest>,
+    #[serde(default)]
+    pub root_props: HashMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -90,6 +179,10 @@ pub struct RootActor {
     claimed_by: Option<String>,
     entities: HashMap<String, RoomActor>,
     labels: HashMap<String, String>,
+    passages: HashMap<String, PassageActor>,
+    root_props: HashMap<String, String>,
+    root_rev: u64,
+    runtime_did: String,
 }
 
 impl RootActor {
@@ -107,7 +200,62 @@ impl RootActor {
             claimed_by: None,
             entities,
             labels,
+            passages: HashMap::new(),
+            root_props: HashMap::new(),
+            root_rev: 0,
+            runtime_did: String::new(),
         }
+    }
+
+    /// Bind the runtime's own DID (used to build full actor URLs).
+    pub fn set_runtime_did(&mut self, runtime_did: &str) {
+        self.runtime_did = runtime_did.to_string();
+    }
+
+    pub fn runtime_did(&self) -> &str {
+        &self.runtime_did
+    }
+
+    /// Bootstrap root's `start` prop to the default entry room when unset.
+    pub fn bootstrap_start(&mut self) {
+        if !self.root_props.contains_key("start") && !self.runtime_did.is_empty() {
+            self.root_props.insert(
+                "start".to_string(),
+                format!(
+                    "{}#{}",
+                    self.runtime_did,
+                    CONCOURSE_ROOM.trim_start_matches('#')
+                ),
+            );
+        }
+    }
+
+    pub fn root_prop(&self, key: &str) -> Option<&str> {
+        self.root_props.get(key).map(String::as_str)
+    }
+
+    pub fn set_root_prop(&mut self, key: &str, value: &str) {
+        if value.is_empty() {
+            self.root_props.remove(key);
+        } else {
+            self.root_props.insert(key.to_string(), value.to_string());
+        }
+        self.root_rev = self.root_rev.saturating_add(1);
+    }
+
+    pub fn root_rev(&self) -> u64 {
+        self.root_rev
+    }
+
+    pub fn start_room_url(&self) -> Option<String> {
+        self.root_prop("start")
+            .map(str::trim)
+            .filter(|value| crate::protocol::is_full_did_url(value))
+            .map(str::to_string)
+    }
+
+    pub fn actor_url(&self, fragment: &str) -> String {
+        format!("{}{}", self.runtime_did, fragment)
     }
 
     /// Build the serialisable manifest from the current in-memory root,
@@ -126,7 +274,17 @@ impl RootActor {
             .collect::<Vec<_>>();
         // Deterministic ordering so an unchanged root keeps a stable CID.
         rooms.sort_by(|left, right| left.fragment.cmp(&right.fragment));
-        RootManifest { rooms }
+        let mut passages = self
+            .passages
+            .values()
+            .map(PassageActor::to_manifest)
+            .collect::<Vec<_>>();
+        passages.sort_by(|left, right| left.fragment.cmp(&right.fragment));
+        RootManifest {
+            rooms,
+            passages,
+            root_props: self.root_props.clone(),
+        }
     }
 
     /// Rebuild the root from a persisted manifest. Transient state starts
@@ -146,11 +304,25 @@ impl RootActor {
             );
             labels.insert(CONCOURSE_ROOM.to_string(), CONCOURSE_ROOM.to_string());
         }
+        let passages = manifest
+            .passages
+            .into_iter()
+            .map(|passage| {
+                (
+                    passage.fragment.clone(),
+                    PassageActor::from_manifest(passage),
+                )
+            })
+            .collect();
         Self {
             owners: owners.into_iter().collect(),
             claimed_by: None,
             entities,
             labels,
+            passages,
+            root_props: manifest.root_props,
+            root_rev: 0,
+            runtime_did: String::new(),
         }
     }
 
@@ -295,6 +467,311 @@ impl RootActor {
             .get_mut(source_fragment)
             .ok_or_else(|| anyhow!("entity not found"))?;
         source_room.add_exit(label, target)
+    }
+
+    pub fn find_passage(&self, fragment: &str) -> Option<&PassageActor> {
+        self.passages.get(fragment)
+    }
+
+    pub fn passage_mut(&mut self, fragment: &str) -> Option<&mut PassageActor> {
+        self.passages.get_mut(fragment)
+    }
+
+    pub fn has_passage(&self, fragment: &str) -> bool {
+        self.passages.contains_key(fragment)
+    }
+
+    pub fn passages(&self) -> impl Iterator<Item = &PassageActor> {
+        self.passages.values()
+    }
+
+    pub fn remove_passage(&mut self, fragment: &str) -> Option<PassageActor> {
+        self.passages.remove(fragment)
+    }
+
+    /// Standard lambda-ma `dig <direction> [to <name-or-did>] [back <direction>] [with ...]`.
+    /// Creates a passage owned by the caller and, when `to` names no existing
+    /// room, a new private room owned by the caller. Does not enter either
+    /// room; the client follows the `:dig` event with a traversal intent.
+    pub fn dig_passage(
+        &mut self,
+        caller: &str,
+        source: &str,
+        tokens: &[&str],
+    ) -> Result<DigPassageOutcome> {
+        let source_fragment = self.resolve_entity_fragment(source)?;
+        {
+            let room = self
+                .entities
+                .get(&source_fragment)
+                .ok_or_else(|| anyhow!("entity not found"))?;
+            let owner_is_caller = room.owner() == Some(caller);
+            if !owner_is_caller && !self.is_owner(caller) {
+                return Err(anyhow!("only the room owner may dig from this room"));
+            }
+        }
+
+        let Some(first) = tokens
+            .first()
+            .copied()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            return Err(anyhow!("dig requires a direction or passage DID-URL"));
+        };
+
+        // `dig <passage-did-url> <name>` rebinds an existing local exit.
+        if first.starts_with("did:") {
+            let Some(name) = tokens.get(1).copied().filter(|value| !value.is_empty()) else {
+                return Err(anyhow!("usage: dig <passage-did-url> <name>"));
+            };
+            let passage_fragment = first
+                .split_once('#')
+                .map(|(_, fragment)| format!("#{fragment}"))
+                .ok_or_else(|| anyhow!("passage DID-URL needs a fragment"))?;
+            if !self.passages.contains_key(&passage_fragment) {
+                return Err(anyhow!("unknown passage '{first}'"));
+            }
+            let source_url = self.actor_url(&source_fragment);
+            let target = self
+                .passages
+                .get(&passage_fragment)
+                .and_then(|passage| {
+                    passage
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| **endpoint != source_url)
+                })
+                .cloned()
+                .unwrap_or_default();
+            let room = self
+                .entities
+                .get_mut(&source_fragment)
+                .ok_or_else(|| anyhow!("entity not found"))?;
+            room.set_exit(name, &target, &passage_fragment);
+            if let Some(passage) = self.passages.get_mut(&passage_fragment) {
+                passage.add_endpoint(&source_url);
+            }
+            return Ok(DigPassageOutcome {
+                direction: name.to_string(),
+                source_fragment,
+                destination_url: target,
+                message: format!("bound exit {name} to passage {first}"),
+            });
+        }
+
+        let direction = first.to_string();
+        #[derive(Default)]
+        struct Parsed {
+            destination: Option<String>,
+            back: Option<String>,
+            with: Option<String>,
+        }
+        let mut parsed = Parsed::default();
+        let mut index = 1usize;
+        while index < tokens.len() {
+            match tokens[index] {
+                "to" => {
+                    index += 1;
+                    let mut words = Vec::new();
+                    while index < tokens.len() && !matches!(tokens[index], "to" | "back" | "with") {
+                        words.push(tokens[index]);
+                        index += 1;
+                    }
+                    if words.is_empty() {
+                        return Err(anyhow!("dig to requires a room name or DID-URL"));
+                    }
+                    parsed.destination = Some(words.join(" "));
+                }
+                "back" => {
+                    index += 1;
+                    let Some(back) = tokens.get(index).copied().filter(|value| !value.is_empty())
+                    else {
+                        return Err(anyhow!("dig back requires a direction"));
+                    };
+                    parsed.back = Some(back.to_string());
+                    index += 1;
+                }
+                "with" => {
+                    parsed.with = Some(tokens[index + 1..].join(" "));
+                    break;
+                }
+                other => {
+                    return Err(anyhow!("unsupported dig token '{other}'"));
+                }
+            }
+        }
+        let _ = parsed.with;
+
+        let source_url = self.actor_url(&source_fragment);
+        let mut destination_fragment: Option<String> = None;
+        let destination_url = match parsed.destination.as_deref() {
+            Some(target) if target.starts_with("did:") => {
+                if !crate::protocol::is_full_did_url(target) {
+                    return Err(anyhow!(
+                        "dig to requires a full DID-URL (did:ma:...#fragment)"
+                    ));
+                }
+                target.to_string()
+            }
+            Some(name) => {
+                let fragment = if let Ok(existing) = self.resolve_entity_fragment(name) {
+                    existing
+                } else {
+                    let label = name.trim().to_string();
+                    if label.trim_start_matches('#') == CONCOURSE_ROOM.trim_start_matches('#') {
+                        return Err(anyhow!("#concourse is a reserved room"));
+                    }
+                    if self.labels.contains_key(label.as_str()) {
+                        return Err(anyhow!("entity label already exists"));
+                    }
+                    let spec = RoomSpec {
+                        label: label.clone(),
+                        description: String::new(),
+                        target: None,
+                    };
+                    let fragment = self.create_room(caller, &spec)?;
+                    if let Some(room) = self.entities.get_mut(&fragment) {
+                        room.policy = ChannelEntryPolicy::closed();
+                        room.set_prop("public", "false");
+                    }
+                    fragment
+                };
+                destination_fragment = Some(fragment.clone());
+                self.actor_url(&fragment)
+            }
+            None => {
+                let label = format!("room-{}", nanoid!(6));
+                let spec = RoomSpec {
+                    label,
+                    description: String::new(),
+                    target: None,
+                };
+                let fragment = self.create_room(caller, &spec)?;
+                if let Some(room) = self.entities.get_mut(&fragment) {
+                    room.policy = ChannelEntryPolicy::closed();
+                    room.set_prop("public", "false");
+                }
+                destination_fragment = Some(fragment.clone());
+                self.actor_url(&fragment)
+            }
+        };
+
+        let passage_fragment = loop {
+            let fragment = format!("#passage-{}", nanoid!(10));
+            if !self.passages.contains_key(fragment.as_str()) {
+                break fragment;
+            }
+        };
+        let endpoints = vec![source_url.clone(), destination_url.clone()];
+        self.passages.insert(
+            passage_fragment.clone(),
+            PassageActor::new(
+                passage_fragment.clone(),
+                Some(caller.to_string()),
+                endpoints,
+            ),
+        );
+
+        let target_for_exit = destination_fragment
+            .clone()
+            .unwrap_or_else(|| destination_url.clone());
+        if let Some(room) = self.entities.get_mut(&source_fragment) {
+            room.set_exit(&direction, &target_for_exit, &passage_fragment);
+        }
+        if let Some(dest_fragment) = destination_fragment.as_deref() {
+            let back_direction = parsed.back.as_deref().unwrap_or(&direction);
+            if let Some(room) = self.entities.get_mut(dest_fragment) {
+                room.ensure_exit(back_direction, &source_fragment, &passage_fragment);
+            }
+        }
+
+        Ok(DigPassageOutcome {
+            direction: direction.clone(),
+            source_fragment,
+            destination_url: destination_url.clone(),
+            message: format!("dug passage {passage_fragment} {direction} -> {destination_url}"),
+        })
+    }
+
+    /// Remove a local exit by direction. Returns the passage DID-URL if the
+    /// exit referenced a passage.
+    pub fn fill_exit(
+        &mut self,
+        caller: &str,
+        source: &str,
+        direction: &str,
+    ) -> Result<Option<String>> {
+        let source_fragment = self.resolve_entity_fragment(source)?;
+        let source_url = self.actor_url(&source_fragment);
+        {
+            let room = self
+                .entities
+                .get(&source_fragment)
+                .ok_or_else(|| anyhow!("entity not found"))?;
+            if room.owner() != Some(caller) && !self.is_owner(caller) {
+                return Err(anyhow!("only the room owner may fill an exit"));
+            }
+            let Some(exit) = room.exit_named(direction) else {
+                return Err(anyhow!("exit not found"));
+            };
+            let passage_fragment = exit.fragment.clone();
+            self.entities
+                .get_mut(&source_fragment)
+                .expect("room exists")
+                .remove_exit(direction)?;
+            let passage_url = passage_fragment
+                .strip_prefix('#')
+                .map(|fragment| format!("{}#{fragment}", self.runtime_did));
+            if let Some(passage) = self.passages.get_mut(&passage_fragment) {
+                passage.remove_endpoint(&source_url);
+            }
+            return Ok(passage_url);
+        }
+    }
+
+    /// Register an existing passage DID-URL as a local exit.
+    pub fn register_exit(
+        &mut self,
+        caller: &str,
+        source: &str,
+        name: &str,
+        passage_url: &str,
+    ) -> Result<()> {
+        let source_fragment = self.resolve_entity_fragment(source)?;
+        let room = self
+            .entities
+            .get(&source_fragment)
+            .ok_or_else(|| anyhow!("entity not found"))?;
+        if room.owner() != Some(caller) && !self.is_owner(caller) {
+            return Err(anyhow!("only the room owner may register an exit"));
+        }
+        if !crate::protocol::is_full_did_url(passage_url) {
+            return Err(anyhow!("passage must be a full DID-URL"));
+        }
+        let passage_fragment = passage_url
+            .split_once('#')
+            .map(|(_, fragment)| format!("#{fragment}"))
+            .ok_or_else(|| anyhow!("passage DID-URL needs a fragment"))?;
+        let source_url = self.actor_url(&source_fragment);
+        let target = if let Some(passage) = self.passages.get(&passage_fragment) {
+            passage
+                .endpoints
+                .iter()
+                .find(|endpoint| **endpoint != source_url)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let room = self
+            .entities
+            .get_mut(&source_fragment)
+            .ok_or_else(|| anyhow!("entity not found"))?;
+        room.set_exit(name, &target, &passage_fragment);
+        if let Some(passage) = self.passages.get_mut(&passage_fragment) {
+            passage.add_endpoint(&source_url);
+        }
+        Ok(())
     }
 
     fn generate_fragment(&self) -> String {
@@ -766,6 +1243,7 @@ impl RootActor {
             locked: room.get_prop("locked").map(str::to_string),
             presence: room.presence.values().cloned().collect(),
             exits: room.exits.clone(),
+            rev: room.room_rev,
             irc_occupants: room.irc_occupant_nicks(),
         })
     }

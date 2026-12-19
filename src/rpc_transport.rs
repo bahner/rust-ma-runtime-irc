@@ -13,10 +13,9 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::bridge::{spawn_room_bridge, BridgeMessage};
-use crate::channel::{IrcBinding, PresenceRecord, RoomSpec};
-use crate::root::{
-    DigOutcome, EnterResult, RoomSnapshot, RootActor, TraverseReply, CONCOURSE_ROOM,
-};
+use crate::channel::{IrcBinding, PresenceRecord};
+use crate::protocol::*;
+use crate::root::{RoomSnapshot, RootActor, TraverseReply};
 
 #[derive(Clone)]
 pub struct RpcRuntime {
@@ -27,6 +26,7 @@ pub struct RpcRuntime {
     pub signing_key: SigningKey,
     pub runtime_did: String,
     pub irc_bridges: Arc<tokio::sync::Mutex<HashMap<String, mpsc::Sender<BridgeMessage>>>>,
+    pub pending_replies: Arc<tokio::sync::Mutex<HashMap<String, oneshot::Sender<Message>>>>,
 }
 
 impl RpcRuntime {
@@ -68,6 +68,7 @@ pub async fn init_rpc_runtime(
         signing_key,
         runtime_did: runtime_did.to_string(),
         irc_bridges: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        pending_replies: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     })
 }
 
@@ -90,6 +91,13 @@ pub async fn run_rpc_loop(
                 );
                 continue;
             }
+            if let Some(reply_to) = message.reply_to.clone() {
+                let waiter = runtime.pending_replies.lock().await.remove(&reply_to);
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(message);
+                    continue;
+                }
+            }
             debug!(from = %message.from, to = %message.to, id = %message.id, "dispatching actor message");
             if let Err(error) = handle_rpc_message(&runtime, &root, &message).await {
                 warn!(error = %error, from = %message.from, id = %message.id, "rpc handler error");
@@ -107,9 +115,9 @@ async fn handle_rpc_message(
     let to = Did::try_from(message.to.as_str()).context("invalid RPC target did")?;
 
     let (_, payload) = decode_content(&message.content).context("decoding RPC multicodec")?;
-    let term: CborValue =
+    let term_value: CborValue =
         ciborium::de::from_reader(&mut &payload[..]).context("decoding RPC term")?;
-    let (verb, args) = parse_term(&term)?;
+    let (verb, args, raw_args) = parse_term(&term_value)?;
 
     // Always answer ping. If addressed to a fragment, reply from that fragment;
     // if addressed to bare runtime DID, reply from bare runtime DID.
@@ -134,155 +142,114 @@ async fn handle_rpc_message(
     };
 
     match (fragment, verb.as_str()) {
-        ("concourse", ":enter") => {
-            info!(from = %message.from, fragment, verb = %verb, "handling room enter via #concourse");
-            let nick = args.first().cloned().unwrap_or_default();
-            let (parent, name, description) = {
-                let mut guard = root.lock().await;
-                match guard.enter_entity(&message.from, CONCOURSE_ROOM, "{}")? {
-                    EnterResult::Joined | EnterResult::ConcourseGuide(_) => {}
-                }
-                let room = guard
-                    .entity_mut(CONCOURSE_ROOM)
-                    .ok_or_else(|| anyhow!("concourse room missing"))?;
-                (
-                    format!("{}#concourse", runtime.runtime_did),
-                    room.label.clone(),
-                    room.description().to_string(),
-                )
-            };
-
-            let reply_payload = encode_enter_ok(&parent, &nick, &name, &description)?;
-            let from_actor = format!("{}#concourse", runtime.runtime_did);
-            send_reply(
-                runtime,
-                &from_actor,
-                &message.from,
-                &message.id,
-                &reply_payload,
-            )
-            .await?;
-        }
-        ("root", ":enter") => {
-            info!(from = %message.from, fragment, verb = %verb, "handling room enter via #root");
-            let target_room = args
-                .first()
-                .filter(|room| !room.trim().is_empty())
-                .map(String::as_str)
-                .unwrap_or("#concourse");
-            let nick = args.get(1).cloned().unwrap_or_default();
-            let (parent, name, description) = {
-                let mut guard = root.lock().await;
-                match guard.enter_entity(&message.from, target_room, "{}")? {
-                    EnterResult::Joined | EnterResult::ConcourseGuide(_) => {}
-                }
-                let room = guard
-                    .entity_mut(target_room)
-                    .ok_or_else(|| anyhow!("target room missing"))?;
-                let parent = if target_room.starts_with("did:ma:") {
-                    target_room.to_string()
-                } else {
-                    format!("{}{}", runtime.runtime_did, room.fragment)
-                };
-                (parent, room.label.clone(), room.description().to_string())
-            };
-
-            let reply_payload =
-                match enter_room_channel(runtime, root, target_room, &message.from, &nick).await {
-                    Ok(()) => encode_enter_ok(&parent, &nick, &name, &description)?,
-                    Err(error) => encode_command_result(Err(error))?,
-                };
-            let from_actor = format!("{}#root", runtime.runtime_did);
-            send_reply(
-                runtime,
-                &from_actor,
-                &message.from,
-                &message.id,
-                &reply_payload,
-            )
-            .await?;
-        }
-        ("concourse", ":dig") => {
-            info!(from = %message.from, fragment, verb = %verb, "digging into room");
-            let tokens = args.iter().map(String::as_str).collect::<Vec<_>>();
-            let result = match RoomSpec::from_tokens(&tokens) {
-                Ok(spec) => root.lock().await.dig_or_enter(&message.from, spec),
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(outcome) => {
-                    let reply_payload =
-                        encode_dig_ok(runtime, root, &outcome, &message.from).await?;
-                    let from_actor = format!("{}#concourse", runtime.runtime_did);
-                    send_reply(
-                        runtime,
-                        &from_actor,
-                        &message.from,
-                        &message.id,
-                        &reply_payload,
-                    )
-                    .await?;
-                }
-                Err(error) => {
-                    let reply_payload = encode_command_result(Err(error))?;
-                    let from_actor = format!("{}#concourse", runtime.runtime_did);
-                    send_reply(
-                        runtime,
-                        &from_actor,
-                        &message.from,
-                        &message.id,
-                        &reply_payload,
-                    )
-                    .await?;
-                }
-            }
-        }
-        ("concourse", ":look") => {
-            info!(from = %message.from, verb = %verb, "handling #concourse look");
+        ("root", ":ctx?") => {
             let payload = {
                 let guard = root.lock().await;
-                match guard.room_snapshot(CONCOURSE_ROOM) {
-                    Some(snapshot) => encode_room_ctx(&runtime.runtime_did, &guard, &snapshot),
-                    None => encode_command_result(Err(anyhow!("concourse room missing"))),
+                match runtime_ctx(runtime, &guard) {
+                    Ok(ctx) => ok_tuple(ctx)?,
+                    Err(error) => error_tuple(error.to_string())?,
                 }
-            }?;
-            let from_actor = format!("{}#concourse", runtime.runtime_did);
+            };
+            let from_actor = format!("{}#root", runtime.runtime_did);
             send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
         }
-        ("concourse", _) => {
-            info!(from = %message.from, fragment, verb = %verb, "handling #concourse command");
-            let command = command_input(&verb, &args);
-            // Resolve a room fragment before deletion so its IRC bridge can
-            // be stopped afterwards.
-            let doomed = if matches!(verb.as_str(), ":delete" | ":del") {
-                match args.first() {
-                    Some(name) => root.lock().await.fragment_for(name),
-                    None => None,
-                }
-            } else {
-                None
+        ("root", ":register") => {
+            let from_actor = format!("{}#root", runtime.runtime_did);
+            let ctx = {
+                let guard = root.lock().await;
+                runtime_ctx(runtime, &guard)
             };
-            let result = root.lock().await.concourse_command(&message.from, &command);
-            if result.is_ok() {
-                if let Some(fragment) = doomed {
-                    stop_room_bridge(runtime, &fragment).await;
+            let payload = match ctx {
+                Ok(ctx) => encode_cbor(&term(":ctx", vec![ctx]))?,
+                Err(error) => error_tuple(error.to_string())?,
+            };
+            send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
+        }
+        ("root", ":enter") => {
+            info!(from = %message.from, fragment, verb = %verb, "handling root entry discovery");
+            let from_actor = format!("{}#root", runtime.runtime_did);
+            let payload = match raw_arg(&raw_args, 0) {
+                None | Some(CborValue::Text(_)) => {
+                    error_tuple("root :enter requires an entry ctx map")?
                 }
-            }
-            let reply_payload = encode_command_result(result)?;
-            let from_actor = format!("{}#concourse", runtime.runtime_did);
-            send_reply(
-                runtime,
-                &from_actor,
-                &message.from,
-                &message.id,
-                &reply_payload,
-            )
-            .await?;
+                Some(CborValue::Map(_)) => {
+                    let guard = root.lock().await;
+                    match guard.start_room_url() {
+                        Some(room) => encode_cbor(&term(":entrance", vec![ctext(&room)]))?,
+                        None => encode_cbor(&term(
+                            ":deny",
+                            vec![ctext("root has no start room configured")],
+                        ))?,
+                    }
+                }
+                Some(_) => error_tuple("root :enter requires an entry ctx map")?,
+            };
+            send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
+        }
+        ("root", ":prop") => {
+            let from_actor = format!("{}#root", runtime.runtime_did);
+            let payload = {
+                let mut guard = root.lock().await;
+                let caller_is_owner = guard.is_owner(&message.from);
+                match raw_text(&raw_args, 0) {
+                    Some(key) if !key.is_empty() => {
+                        const PROTECTED: &[&str] = &[
+                            "owner",
+                            "parent",
+                            "parent-ctx",
+                            "children",
+                            "here",
+                            "recovery-secret",
+                            "lock-secret",
+                            "locked",
+                            "closed",
+                            "ctx",
+                            "src",
+                            "dst",
+                        ];
+                        if PROTECTED.contains(&key) {
+                            error_tuple(format!("protected prop '{key}'"))?
+                        } else if raw_arg(&raw_args, 1).is_some() && !caller_is_owner {
+                            error_tuple("only owners may set root props")?
+                        } else {
+                            let value = raw_text(&raw_args, 1).unwrap_or("");
+                            if raw_arg(&raw_args, 1).is_some() {
+                                guard.set_root_prop(key, value);
+                                encode_cbor(&ctext(":ok"))?
+                            } else {
+                                ok_tuple(ctext(guard.root_prop(key).unwrap_or("(unset)")))?
+                            }
+                        }
+                    }
+                    _ => error_tuple("usage: :prop <key> [value]")?,
+                }
+            };
+            send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
+        }
+        ("root", ":name?") => {
+            let payload = ok_tuple(ctext("Ma IRC runtime"))?;
+            let from_actor = format!("{}#root", runtime.runtime_did);
+            send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
+        }
+        ("root", ":nick?") => {
+            let payload = ok_tuple(ctext("root"))?;
+            let from_actor = format!("{}#root", runtime.runtime_did);
+            send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
+        }
+        ("root", ":description?") => {
+            let payload = ok_tuple(ctext("Runtime trust anchor and entry root."))?;
+            let from_actor = format!("{}#root", runtime.runtime_did);
+            send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
+        }
+        ("root", ":kind?") => {
+            let payload = ok_tuple(ctext("/ma/node/0.0.1"))?;
+            let from_actor = format!("{}#root", runtime.runtime_did);
+            send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
         }
         ("root", _) => {
-            let reply_payload = encode_command_result(Err(anyhow!(
-                "unsupported #root command '{verb}' (try: :enter)"
-            )))?;
+            let reply_payload = error_tuple(format!(
+                "unsupported #root command '{verb}' (try: :ctx?, :enter, :register, :prop)"
+            ))?;
             let from_actor = format!("{}#root", runtime.runtime_did);
             send_reply(
                 runtime,
@@ -293,19 +260,35 @@ async fn handle_rpc_message(
             )
             .await?;
         }
+
         _ => {
             info!(from = %message.from, fragment, verb = %verb, "handling room/exit command");
 
+            let room_fragment = format!("#{fragment}");
+            if root.lock().await.has_passage(&room_fragment) {
+                handle_passage_message(
+                    runtime,
+                    root,
+                    &room_fragment,
+                    &message.from,
+                    &message.id,
+                    &verb,
+                    &raw_args,
+                )
+                .await?;
+                return Ok(());
+            }
+
             // Addressable exit children (#exit-…) only answer :traverse with
             // a traverse-ctx; every address in the reply is a full DID-URL.
-            let exit_fragment = format!("#{fragment}");
+            let exit_fragment = room_fragment.clone();
             let exit_reply = {
                 let guard = root.lock().await;
                 if guard.find_exit(&exit_fragment).is_none() {
                     None
                 } else {
                     let payload = if verb == ":traverse" {
-                        let did = traversal_did(&term);
+                        let did = traversal_did(&term_value);
                         match guard.exit_traverse(
                             &exit_fragment,
                             &message.from,
@@ -368,71 +351,532 @@ async fn handle_rpc_message(
                 return Ok(());
             }
 
-            let room_fragment = format!("#{fragment}");
-
-            // Standard room entry handshake: commit presence and reply with
-            // the DID ctx, echoing the dialed (canonical, full) room DID-URL.
+            // Standard room entry handshake.
             if verb == ":enter" {
-                let nick = args.first().cloned().unwrap_or_default();
-                let entered = {
-                    let mut guard = root.lock().await;
-                    guard.enter_entity(&message.from, &room_fragment, &nick)
-                };
-                let payload = match entered {
-                    Ok(_) => match enter_room_channel(
+                // A bytes argument is a passage approval; anything else is a
+                // direct entry (nick text or a self-sent ctx map).
+                if let Some(CborValue::Bytes(approval)) = raw_arg(&raw_args, 0) {
+                    let payload = handle_room_passage_enter(
                         runtime,
                         root,
                         &room_fragment,
                         &message.from,
-                        &nick,
+                        approval,
+                        raw_arg(&raw_args, 1),
+                        &message.id,
                     )
-                    .await
-                    {
-                        Ok(()) => encode_did_enter_ok(&message.from, &message.to, &nick),
-                        Err(error) => encode_command_result(Err(error)),
-                    },
-                    Err(error) => encode_command_result(Err(error)),
+                    .await?;
+                    send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                    return Ok(());
+                }
+                let nick = match raw_arg(&raw_args, 0) {
+                    None => String::new(),
+                    Some(CborValue::Text(nick)) => nick.clone(),
+                    Some(CborValue::Map(ctx)) => {
+                        let map = CborValue::Map(ctx.clone());
+                        text_field(&map, "nick")
+                            .or_else(|| text_field(&map, "name"))
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                    Some(_) => String::new(),
+                };
+                let entered = {
+                    let mut guard = root.lock().await;
+                    match guard.entity_mut(&room_fragment) {
+                        Some(room) => match room.enter_record(&message.from, &nick) {
+                            Ok((mut record, new)) => {
+                                if let Some(CborValue::Map(_)) = raw_arg(&raw_args, 0) {
+                                    if let Some(map) = raw_arg(&raw_args, 0) {
+                                        if let Some(kind) = text_field(map, "kind") {
+                                            record.kind = kind.to_string();
+                                        }
+                                        if let Some(protocol) = text_field(map, "protocol") {
+                                            record.protocol = protocol.to_string();
+                                        }
+                                        if let Some(name) = text_field(map, "name") {
+                                            record.name = name.to_string();
+                                        }
+                                        if let Some(nick) = text_field(map, "nick") {
+                                            record.nick = nick.to_string();
+                                            record.ctx = nick.to_string();
+                                        }
+                                        if let Some(description) = text_field(map, "description") {
+                                            record.description = description.to_string();
+                                        }
+                                        if let Some(visible) = text_field(map, "visible") {
+                                            record.visible = visible != "false";
+                                        }
+                                        room.presence.insert(record.did.clone(), record.clone());
+                                    }
+                                }
+                                Ok((record, new, room.room_rev))
+                            }
+                            Err(error) => Err(error),
+                        },
+                        None => Err(anyhow!("entity not found")),
+                    }
+                };
+                let payload = match entered {
+                    Ok((record, _new, _rev)) => {
+                        match enter_room_channel(
+                            runtime,
+                            root,
+                            &room_fragment,
+                            &message.from,
+                            &nick,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                                let ctx = child_ctx_for_presence(&actor, &record, None);
+                                ok_tuple(ctx)
+                            }
+                            Err(error) => error_tuple(error.to_string()),
+                        }
+                    }
+                    Err(error) => error_tuple(error.to_string()),
                 }?;
                 send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
                 return Ok(());
             }
 
-            // Room presentation ctx: children (exits + presence) so the
-            // avatar resolver can find exits for `go`.
+            // Room presentation ctx (lambda-ma room-ctx).
             if verb == ":look" {
                 let payload = {
                     let guard = root.lock().await;
                     match guard.room_snapshot(&room_fragment) {
                         Some(snapshot) => encode_room_ctx(&runtime.runtime_did, &guard, &snapshot),
-                        None => encode_command_result(Err(anyhow!("entity not found"))),
+                        None => error_tuple("entity not found"),
                     }
                 }?;
                 send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
                 return Ok(());
             }
 
-            // Dig a new room from inside this room (owner-gated).
+            if matches!(verb.as_str(), ":who?" | ":occupants?" | ":things?") {
+                let payload = {
+                    let guard = root.lock().await;
+                    match guard.room_snapshot(&room_fragment) {
+                        Some(snapshot) => {
+                            let actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                            let entries = snapshot
+                                .presence
+                                .iter()
+                                .filter(|presence| presence.visible)
+                                .map(|presence| child_ctx_for_presence(&actor, presence, None))
+                                .collect::<Vec<_>>();
+                            ok_tuple(CborValue::Array(entries))
+                        }
+                        None => error_tuple("entity not found"),
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":exits?" {
+                let payload = {
+                    let guard = root.lock().await;
+                    match guard.room_snapshot(&room_fragment) {
+                        Some(snapshot) => {
+                            let entries = snapshot
+                                .exits
+                                .iter()
+                                .map(|exit| {
+                                    let actor = format!("{}{}", runtime.runtime_did, exit.fragment);
+                                    ctx_map(vec![
+                                        ("actor", ctext(&actor)),
+                                        ("kind", ctext("passage")),
+                                        ("protocol", ctext("/ma/passage/0.0.1")),
+                                        ("name", ctext(&exit.name)),
+                                        ("nick", ctext(&exit.name)),
+                                        (
+                                            "description",
+                                            ctext(&format!("An exit leading {}.", exit.name)),
+                                        ),
+                                    ])
+                                })
+                                .collect::<Vec<_>>();
+                            ok_tuple(CborValue::Array(entries))
+                        }
+                        None => error_tuple("entity not found"),
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":children?" {
+                let payload = {
+                    let guard = root.lock().await;
+                    let caller_is_owner = guard.is_owner(&message.from);
+                    match guard.room_snapshot(&room_fragment) {
+                        Some(snapshot) => {
+                            if !caller_is_owner
+                                && snapshot.owner.as_deref() != Some(message.from.as_str())
+                            {
+                                error_tuple("forbidden")
+                            } else {
+                                let actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                                let children = snapshot
+                                    .presence
+                                    .iter()
+                                    .filter(|presence| presence.visible)
+                                    .map(|presence| {
+                                        (
+                                            ctext(&presence.did),
+                                            child_ctx_for_presence(&actor, presence, None),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                ok_tuple(CborValue::Map(children))
+                            }
+                        }
+                        None => error_tuple("entity not found"),
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            // Standard lambda-ma `dig`: build a passage (and destination room).
             if verb == ":dig" {
                 let tokens = args.iter().map(String::as_str).collect::<Vec<_>>();
-                let result = match RoomSpec::from_tokens(&tokens) {
-                    Ok(spec) => {
-                        let mut guard = root.lock().await;
-                        guard.dig_from_room(&message.from, &room_fragment, spec)
-                    }
-                    Err(error) => Err(error),
-                };
+                let result = root
+                    .lock()
+                    .await
+                    .dig_passage(&message.from, &room_fragment, &tokens);
                 match result {
                     Ok(outcome) => {
-                        let payload = encode_dig_ok(runtime, root, &outcome, &message.from).await?;
+                        let source_ctx = {
+                            let guard = root.lock().await;
+                            guard
+                                .room_snapshot(&outcome.source_fragment)
+                                .and_then(|snapshot| {
+                                    let actor = format!(
+                                        "{}{}",
+                                        runtime.runtime_did, outcome.source_fragment
+                                    );
+                                    snapshot
+                                        .presence
+                                        .iter()
+                                        .find(|presence| presence.did == message.from)
+                                        .map(|presence| {
+                                            child_ctx_for_presence(&actor, presence, None)
+                                        })
+                                })
+                                .unwrap_or_else(|| ctext(&message.from))
+                        };
+                        let event = term(
+                            ":event",
+                            vec![ctext(":dig"), source_ctx, ctext(&outcome.direction)],
+                        );
+                        let presence = root
+                            .lock()
+                            .await
+                            .room_snapshot(&outcome.source_fragment)
+                            .map(|snapshot| snapshot.presence)
+                            .unwrap_or_default();
+                        let from_actor =
+                            format!("{}{}", runtime.runtime_did, outcome.source_fragment);
+                        broadcast_terms(runtime, &from_actor, &presence, &[event]).await;
+                        let payload = ok_tuple(ctext(&outcome.message))?;
                         send_reply(runtime, &message.to, &message.from, &message.id, &payload)
                             .await?;
                     }
                     Err(error) => {
-                        let payload = encode_command_result(Err(error))?;
+                        let payload = error_tuple(error.to_string())?;
                         send_reply(runtime, &message.to, &message.from, &message.id, &payload)
                             .await?;
                     }
                 }
+                return Ok(());
+            }
+
+            if verb == ":exit" {
+                let payload = {
+                    let name = raw_text(&raw_args, 0).unwrap_or_default();
+                    let passage_url = raw_text(&raw_args, 1).unwrap_or_default();
+                    let mut guard = root.lock().await;
+                    match guard.register_exit(&message.from, &room_fragment, name, passage_url) {
+                        Ok(()) => {
+                            let from_actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                            drop(guard);
+                            let notice = term(":endpoint", vec![ctext(&from_actor)]);
+                            let passage_fragment = passage_url
+                                .split_once('#')
+                                .map(|(_, fragment)| format!("#{fragment}"))
+                                .unwrap_or_default();
+                            if root.lock().await.has_passage(&passage_fragment) {
+                                let _ = send_term(runtime, &from_actor, passage_url, &notice).await;
+                            }
+                            encode_cbor(&ctext(":ok"))
+                        }
+                        Err(error) => error_tuple(error.to_string()),
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":fill" {
+                let payload = match raw_arg(&raw_args, 0) {
+                    Some(CborValue::Bytes(broadcast)) => {
+                        match verifier(runtime).verify_any(broadcast).await {
+                            Ok((passage_url, fill_payload))
+                                if text_field(&fill_payload, "fill") == Some("passage") =>
+                            {
+                                match bytes_field(&fill_payload, "request") {
+                                    Some(request_bytes) => {
+                                        match verifier(runtime).verify_any(request_bytes).await {
+                                            Ok((_, request_payload))
+                                                if text_field(&request_payload, "passage")
+                                                    == Some(passage_url.as_str()) =>
+                                            {
+                                                let passage_fragment = passage_url
+                                                    .split_once('#')
+                                                    .map(|(_, fragment)| format!("#{fragment}"))
+                                                    .unwrap_or_default();
+                                                let mut guard = root.lock().await;
+                                                if let Some(room) = guard.entity_mut(&room_fragment)
+                                                {
+                                                    room.exits.retain(|exit| {
+                                                        exit.fragment != passage_fragment
+                                                    });
+                                                    encode_cbor(&ctext(":ok"))
+                                                } else {
+                                                    error_tuple("entity not found")
+                                                }
+                                            }
+                                            _ => error_tuple("fill request does not name passage"),
+                                        }
+                                    }
+                                    None => error_tuple("fill-broadcast is missing request"),
+                                }
+                            }
+                            _ => error_tuple("invalid fill-broadcast"),
+                        }
+                    }
+                    _ => {
+                        let direction = raw_text(&raw_args, 0).unwrap_or_default();
+                        let mut guard = root.lock().await;
+                        match guard.fill_exit(&message.from, &room_fragment, direction) {
+                            Ok(passage_url) => {
+                                if let Some(passage_url) = passage_url {
+                                    let from_actor =
+                                        format!("{}{}", runtime.runtime_did, room_fragment);
+                                    let request_fields = ctx_map(vec![
+                                        ("fill", ctext("passage")),
+                                        ("passage", ctext(&passage_url)),
+                                        ("requestedAt", cuint(now_secs())),
+                                        ("expiresAt", cuint(now_secs() + 60)),
+                                    ]);
+                                    if let Ok(signed) = sign_statement(
+                                        &runtime.signing_key,
+                                        &from_actor,
+                                        &request_fields,
+                                    ) {
+                                        let notice = term(":fill", vec![cbytes(&signed)]);
+                                        let passage_fragment = passage_url
+                                            .split_once('#')
+                                            .map(|(_, fragment)| format!("#{fragment}"))
+                                            .unwrap_or_default();
+                                        drop(guard);
+                                        if root.lock().await.has_passage(&passage_fragment) {
+                                            let _ = send_term(
+                                                runtime,
+                                                &from_actor,
+                                                &passage_url,
+                                                &notice,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                encode_cbor(&ctext(":ok"))
+                            }
+                            Err(error) => error_tuple(error.to_string()),
+                        }
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":prop" {
+                let payload = {
+                    let mut guard = root.lock().await;
+                    let caller = message.from.as_str();
+                    let caller_is_owner = guard.is_owner(caller);
+                    match raw_text(&raw_args, 0) {
+                        Some(key) if !key.is_empty() => {
+                            const PROTECTED: &[&str] = &[
+                                "owner",
+                                "parent",
+                                "parent-ctx",
+                                "children",
+                                "here",
+                                "recovery-secret",
+                                "lock-secret",
+                                "locked",
+                                "closed",
+                                "ctx",
+                                "src",
+                                "dst",
+                            ];
+                            if PROTECTED.contains(&key) {
+                                error_tuple(format!("protected prop '{key}'"))
+                            } else if guard.room_snapshot(&room_fragment).is_none() {
+                                error_tuple("entity not found")
+                            } else {
+                                let room = guard.entity_mut(&room_fragment).expect("room exists");
+                                let room_owner = room.owner().map(str::to_string);
+                                if raw_arg(&raw_args, 1).is_none() {
+                                    ok_tuple(ctext(room.get_prop(key).unwrap_or("(unset)")))
+                                } else if room_owner.is_none()
+                                    || (room_owner.as_deref() != Some(caller) && !caller_is_owner)
+                                {
+                                    error_tuple("only the room owner may set props")
+                                } else {
+                                    let value = raw_text(&raw_args, 1).unwrap_or("");
+                                    room.set_prop(key, value);
+                                    encode_cbor(&ctext(":ok"))
+                                }
+                            }
+                        }
+                        _ => error_tuple("usage: :prop <key> [value]"),
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":owner?" || verb == ":owner" {
+                let payload = {
+                    let guard = root.lock().await;
+                    match guard.room_snapshot(&room_fragment) {
+                        Some(snapshot) => {
+                            ok_tuple(ctext(snapshot.owner.as_deref().unwrap_or("(none)")))
+                        }
+                        None => error_tuple("entity not found"),
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":claim" {
+                let payload = {
+                    let mut guard = root.lock().await;
+                    let caller = message.from.as_str();
+                    let secret = raw_text(&raw_args, 0).unwrap_or_default();
+                    match guard.entity_mut(&room_fragment) {
+                        Some(room) => match room.owner().map(str::to_string) {
+                            None => {
+                                room.set_owner(Some(caller));
+                                encode_cbor(&ctext(":ok"))
+                            }
+                            Some(owner) if owner == caller => encode_cbor(&ctext(":ok")),
+                            Some(_) => {
+                                let recovery =
+                                    room.get_prop("recovery-secret").unwrap_or("").to_string();
+                                if !secret.is_empty() && secret == recovery {
+                                    room.set_prop("recovery-secret", "");
+                                    room.set_owner(Some(caller));
+                                    encode_cbor(&ctext(":ok"))
+                                } else {
+                                    error_tuple("room is already owned")
+                                }
+                            }
+                        },
+                        None => error_tuple("entity not found"),
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":narrate" {
+                let payload = {
+                    let text = raw_text(&raw_args, 0).unwrap_or_default().to_string();
+                    let allowed = if let Some(CborValue::Bytes(approval)) = raw_arg(&raw_args, 1) {
+                        match verifier(runtime).verify_any(approval).await {
+                            Ok((_, approval_payload)) => {
+                                text_field(&approval_payload, "destination")
+                                    == Some(message.to.as_str())
+                                    || bytes_field(&approval_payload, "attestation")
+                                        .and_then(|bytes| {
+                                            verifier(runtime).verify_local(bytes).ok()
+                                        })
+                                        .map(|(_, payload)| {
+                                            text_field(&payload, "location")
+                                                == Some(message.to.as_str())
+                                        })
+                                        .unwrap_or(false)
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        let guard = root.lock().await;
+                        let is_owner = guard.is_owner(&message.from);
+                        guard
+                            .room_snapshot(&room_fragment)
+                            .map(|snapshot| {
+                                is_owner || snapshot.owner.as_deref() == Some(message.from.as_str())
+                            })
+                            .unwrap_or(false)
+                    };
+                    if !allowed {
+                        error_tuple("not authorised to narrate")
+                    } else {
+                        let presence = root
+                            .lock()
+                            .await
+                            .room_snapshot(&room_fragment)
+                            .map(|snapshot| snapshot.presence)
+                            .unwrap_or_default();
+                        let from_actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                        let event = term(":event", vec![ctext(":narrate"), ctext(&text)]);
+                        broadcast_terms(runtime, &from_actor, &presence, &[event]).await;
+                        encode_cbor(&ctext(":ok"))
+                    }
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
+            if verb == ":leave" {
+                let payload = match raw_arg(&raw_args, 0) {
+                    None => {
+                        let mut guard = root.lock().await;
+                        if let Some(room) = guard.entity_mut(&room_fragment) {
+                            room.leave(&message.from);
+                        }
+                        drop(guard);
+                        let sender = runtime
+                            .irc_bridges
+                            .lock()
+                            .await
+                            .get(&room_fragment)
+                            .cloned();
+                        if let Some(sender) = sender {
+                            let _ = sender
+                                .send(BridgeMessage::LeaveActor {
+                                    did: message.from.clone(),
+                                })
+                                .await;
+                        }
+                        encode_cbor(&ctext(":ok"))
+                    }
+                    Some(CborValue::Bytes(bytes)) => {
+                        handle_room_leave_bytes(runtime, root, &room_fragment, &message.from, bytes)
+                            .await
+                    }
+                    Some(_) => error_tuple("invalid :leave argument"),
+                }?;
+                send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;
                 return Ok(());
             }
 
@@ -553,7 +997,11 @@ async fn handle_rpc_message(
                 }
             }
 
-            let reply_payload = encode_command_result(result)?;
+            let reply_payload = if matches!(verb.as_str(), ":say" | ":emote") && result.is_ok() {
+                encode_cbor(&ctext(":ok"))?
+            } else {
+                encode_command_result(result)?
+            };
             let from_actor = format!("{}#{fragment}", runtime.runtime_did);
             send_reply(
                 runtime,
@@ -569,24 +1017,35 @@ async fn handle_rpc_message(
     Ok(())
 }
 
-fn parse_term(term: &CborValue) -> Result<(String, Vec<String>)> {
+fn parse_term(term: &CborValue) -> Result<(String, Vec<String>, Vec<CborValue>)> {
     match term {
-        CborValue::Text(atom) => Ok((atom.clone(), Vec::new())),
+        CborValue::Text(atom) => Ok((atom.clone(), Vec::new(), Vec::new())),
         CborValue::Array(items) => {
             let Some(CborValue::Text(atom)) = items.first() else {
                 return Err(anyhow!("invalid RPC tuple head"));
             };
-            let args = items
+            let raw_args = items.iter().skip(1).cloned().collect::<Vec<_>>();
+            let args = raw_args
                 .iter()
-                .skip(1)
                 .filter_map(|item| match item {
                     CborValue::Text(text) => Some(text.clone()),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            Ok((atom.clone(), args))
+            Ok((atom.clone(), args, raw_args))
         }
         _ => Err(anyhow!("invalid RPC term")),
+    }
+}
+
+fn raw_arg<'a>(args: &'a [CborValue], index: usize) -> Option<&'a CborValue> {
+    args.get(index)
+}
+
+fn raw_text<'a>(args: &'a [CborValue], index: usize) -> Option<&'a str> {
+    match args.get(index)? {
+        CborValue::Text(text) => Some(text.as_str()),
+        _ => None,
     }
 }
 
@@ -663,63 +1122,27 @@ fn encode_traverse_ok(reply: &TraverseReply) -> Result<Vec<u8>> {
     ]))
 }
 
-fn encode_did_enter_ok(did: &str, parent: &str, nick: &str) -> Result<Vec<u8>> {
-    let name = if nick.trim().is_empty() { did } else { nick };
-    ok_tuple(ctx_map(vec![
-        ("actor", ctext(did)),
-        ("did", ctext(did)),
-        ("parent", ctext(parent)),
-        ("kind", ctext("h00man")),
-        ("protocol", ctext("/ma/agent/0.0.1")),
-        ("name", ctext(name)),
-        ("nick", ctext(name)),
-        ("description", ctext("A direct DID presence.")),
-        ("rev", cint(1)),
-    ]))
-}
-
 fn encode_room_ctx(
     runtime_did: &str,
-    root: &RootActor,
+    _root: &RootActor,
     snapshot: &RoomSnapshot,
 ) -> Result<Vec<u8>> {
     let room_actor = room_actor_url(runtime_did, &snapshot.fragment);
 
     let mut children: Vec<(CborValue, CborValue)> = Vec::new();
     for presence in &snapshot.presence {
+        if !presence.visible {
+            continue;
+        }
         children.push((
             ctext(&presence.did),
             child_ctx_for_presence(&room_actor, presence, None),
         ));
     }
+    let mut exits: Vec<(CborValue, CborValue)> = Vec::new();
     for exit in &snapshot.exits {
-        let exit_actor = format!("{runtime_did}{}", exit.fragment);
-        let mut fields = vec![
-            ("actor", ctext(&exit_actor)),
-            ("kind", ctext("exit")),
-            ("protocol", ctext("/ma/exit/0.0.1")),
-            ("parent", ctext(&room_actor)),
-            ("name", ctext(&exit.name)),
-            ("nick", ctext(&exit.name)),
-            (
-                "description",
-                ctext(&format!("An exit leading {}.", exit.name)),
-            ),
-            ("direction", ctext(&exit.name)),
-        ];
-        if let Some(target) = root.room_url(runtime_did, &exit.target) {
-            fields.push(("target-room", ctext(&target)));
-        }
-        children.push((ctext(&exit_actor), ctx_map(fields)));
-    }
-    // Untrusted IRC occupants, rendered as room children so clients list them
-    // among "Occupants:".
-    for nick in &snapshot.irc_occupants {
-        let actor = irc_fake_actor(runtime_did, nick);
-        children.push((
-            ctext(&actor),
-            child_ctx_for_irc_fake(runtime_did, &snapshot.fragment, nick),
-        ));
+        let passage_url = format!("{runtime_did}{}", exit.fragment);
+        exits.push((ctext(&exit.name), ctext(&passage_url)));
     }
 
     let mut fields = vec![
@@ -727,15 +1150,16 @@ fn encode_room_ctx(
         ("kind", ctext("room")),
         ("actor", ctext(&room_actor)),
         ("parent", ctext(&format!("{runtime_did}#root"))),
-        ("rev", cint(0)),
+        ("rev", cuint(snapshot.rev)),
         ("name", ctext(&snapshot.name)),
         ("nick", ctext(&snapshot.name)),
         ("description", ctext(&snapshot.description)),
+        ("children", CborValue::Map(children)),
+        ("exits", CborValue::Map(exits)),
     ];
     if let Some(owner) = &snapshot.owner {
         fields.push(("owner", ctext(owner)));
     }
-    fields.push(("children", CborValue::Map(children)));
     ok_tuple(ctx_map(fields))
 }
 
@@ -765,17 +1189,35 @@ pub(crate) fn child_ctx_for_presence(
     nick_override: Option<&str>,
 ) -> CborValue {
     let nick = nick_override.unwrap_or_else(|| presence.display_nick());
-    ctx_map(vec![
+    let mut fields = vec![
         ("actor", ctext(&presence.did)),
         ("did", ctext(&presence.did)),
         ("parent", ctext(room_actor)),
-        ("kind", ctext("h00man")),
-        ("protocol", ctext("/ma/agent/0.0.1")),
-        ("name", ctext(nick)),
+        ("kind", ctext(&presence.kind)),
+        ("protocol", ctext(&presence.protocol)),
+        (
+            "name",
+            ctext(if presence.name.is_empty() {
+                nick
+            } else {
+                &presence.name
+            }),
+        ),
         ("nick", ctext(nick)),
-        ("description", ctext("A direct DID presence.")),
-        ("rev", cint(1)),
-    ])
+        (
+            "description",
+            ctext(if presence.description.is_empty() {
+                "A direct DID presence."
+            } else {
+                &presence.description
+            }),
+        ),
+        ("rev", cuint(presence.rev)),
+    ];
+    if !presence.visible {
+        fields.push(("visible", ctext("false")));
+    }
+    ctx_map(fields)
 }
 
 pub(crate) fn child_ctx_for_irc_fake(
@@ -804,60 +1246,6 @@ pub(crate) fn event_term(verb: &str, ctx: CborValue, text: Option<&str>) -> Cbor
         items.push(ctext(text));
     }
     CborValue::Array(items)
-}
-
-fn encode_enter_ok(parent: &str, nick: &str, name: &str, description: &str) -> Result<Vec<u8>> {
-    let map = CborValue::Map(vec![
-        (
-            CborValue::Text("parent".to_string()),
-            CborValue::Text(parent.to_string()),
-        ),
-        (
-            CborValue::Text("nick".to_string()),
-            CborValue::Text(nick.to_string()),
-        ),
-        (
-            CborValue::Text("name".to_string()),
-            CborValue::Text(name.to_string()),
-        ),
-        (
-            CborValue::Text("description".to_string()),
-            CborValue::Text(description.to_string()),
-        ),
-        (
-            CborValue::Text("rev".to_string()),
-            CborValue::Integer(ciborium::value::Integer::from(1i64)),
-        ),
-    ]);
-    let tuple = CborValue::Array(vec![CborValue::Text(":ok".to_string()), map]);
-    let mut payload = Vec::new();
-    ciborium::ser::into_writer(&tuple, &mut payload).context("encoding :enter reply")?;
-    Ok(payload)
-}
-
-/// Encode the enter-ok reply for a `dig` outcome. Local rooms also join any
-/// active IRC channel (a join failure becomes a `[:error, reason]` reply); a
-/// foreign target is simply the DID-URL the client should enter next.
-async fn encode_dig_ok(
-    runtime: &RpcRuntime,
-    root: &Arc<tokio::sync::Mutex<RootActor>>,
-    outcome: &DigOutcome,
-    did: &str,
-) -> Result<Vec<u8>> {
-    match outcome {
-        DigOutcome::Local {
-            fragment,
-            name,
-            description,
-        } => match enter_room_channel(runtime, root, fragment, did, "").await {
-            Ok(()) => {
-                let parent = format!("{}{}", runtime.runtime_did, fragment);
-                encode_enter_ok(&parent, "", name, description)
-            }
-            Err(error) => encode_command_result(Err(error)),
-        },
-        DigOutcome::Foreign { target, label } => encode_enter_ok(target, "", label, ""),
-    }
 }
 
 async fn send_reply(
@@ -1081,6 +1469,988 @@ async fn broadcast_room_speech(
         )
     };
     broadcast_terms(runtime, &from_actor, &presence, &terms).await;
+    Ok(())
+}
+
+fn runtime_ctx(runtime: &RpcRuntime, root: &RootActor) -> Result<CborValue> {
+    let entrance = root
+        .start_room_url()
+        .ok_or_else(|| anyhow!("root has no valid start room configured"))?;
+    Ok(ctx_map(vec![
+        ("runtime", ctext(&runtime.runtime_did)),
+        ("root", ctext(&format!("{}#root", runtime.runtime_did))),
+        ("rev", cuint(root.root_rev())),
+        ("entrance", ctext(&entrance)),
+    ]))
+}
+
+async fn send_term(
+    runtime: &RpcRuntime,
+    from_actor: &str,
+    to_actor: &str,
+    term_value: &CborValue,
+) -> Result<String> {
+    let payload = encode_cbor(term_value)?;
+    let message = Message::new(
+        from_actor,
+        to_actor,
+        MESSAGE_TYPE_MESSAGE,
+        CONTENT_TYPE_TERM,
+        &payload,
+        &runtime.signing_key,
+    )
+    .context("building protocol message")?;
+    let id = message.id.clone();
+    let mut outbox = runtime
+        .endpoint
+        .outbox(runtime.resolver.as_ref(), to_actor, INBOX_PROTOCOL_ID)
+        .await
+        .context("opening protocol outbox")?;
+    outbox
+        .send(&message)
+        .await
+        .context("sending protocol message")?;
+    Ok(id)
+}
+
+async fn send_term_with_reply(
+    runtime: &RpcRuntime,
+    from_actor: &str,
+    to_actor: &str,
+    term_value: &CborValue,
+    wait: std::time::Duration,
+) -> Result<Message> {
+    let payload = encode_cbor(term_value)?;
+    let message = Message::new(
+        from_actor,
+        to_actor,
+        MESSAGE_TYPE_MESSAGE,
+        CONTENT_TYPE_TERM,
+        &payload,
+        &runtime.signing_key,
+    )
+    .context("building request message")?;
+    let id = message.id.clone();
+    let (sender, receiver) = oneshot::channel();
+    runtime
+        .pending_replies
+        .lock()
+        .await
+        .insert(id.clone(), sender);
+    let mut outbox = runtime
+        .endpoint
+        .outbox(runtime.resolver.as_ref(), to_actor, INBOX_PROTOCOL_ID)
+        .await
+        .context("opening request outbox")?;
+    if let Err(error) = outbox.send(&message).await {
+        runtime.pending_replies.lock().await.remove(&id);
+        return Err(error).context("sending request message");
+    }
+    match tokio::time::timeout(wait, receiver).await {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(_)) => {
+            runtime.pending_replies.lock().await.remove(&id);
+            Err(anyhow!("reply channel closed"))
+        }
+        Err(_) => {
+            runtime.pending_replies.lock().await.remove(&id);
+            Err(anyhow!("timed out waiting for reply"))
+        }
+    }
+}
+
+fn verifier(runtime: &RpcRuntime) -> Verifier {
+    Verifier::new(
+        runtime.signing_key.clone(),
+        runtime.resolver.clone(),
+        runtime.runtime_did.clone(),
+    )
+}
+
+struct ParsedIntent {
+    issuer: String,
+    did: String,
+    source: Option<String>,
+    passage: String,
+    traverse_id: String,
+    presence_rev: Option<u64>,
+    payload: CborValue,
+}
+
+fn parse_intent(issuer: String, payload: CborValue) -> Result<ParsedIntent> {
+    require_statement(&payload, "intent", "traverse")?;
+    let did = text_field(&payload, "did")
+        .ok_or_else(|| anyhow!("intent is missing did"))?
+        .to_string();
+    if issuer != did {
+        return Err(anyhow!(
+            "intent issuer '{issuer}' does not equal did '{did}'"
+        ));
+    }
+    require_unexpired(&payload)?;
+    let passage = text_field(&payload, "passage")
+        .ok_or_else(|| anyhow!("intent is missing passage"))?
+        .to_string();
+    let traverse_id = text_field(&payload, "traverseId")
+        .ok_or_else(|| anyhow!("intent is missing traverseId"))?
+        .to_string();
+    Ok(ParsedIntent {
+        issuer,
+        did,
+        source: text_field(&payload, "source").map(str::to_string),
+        passage,
+        traverse_id,
+        presence_rev: u64_field(&payload, "presenceRev"),
+        payload,
+    })
+}
+
+async fn verify_intent_bytes(runtime: &RpcRuntime, bytes: &[u8]) -> Result<ParsedIntent> {
+    let (issuer, payload) = verifier(runtime).verify_any(bytes).await?;
+    parse_intent(issuer, payload)
+}
+
+fn child_identity(child: &CborValue) -> Option<String> {
+    text_field(child, "actor")
+        .or_else(|| text_field(child, "did"))
+        .map(str::to_string)
+}
+
+fn child_rev(child: &CborValue) -> Option<u64> {
+    u64_field(child, "rev")
+}
+
+fn stored_child_ctx(
+    runtime: &RpcRuntime,
+    room_fragment: &str,
+    record: &PresenceRecord,
+) -> CborValue {
+    let room_url = room_actor_url(&runtime.runtime_did, room_fragment);
+    child_ctx_for_presence(&room_url, record, None)
+}
+
+async fn handle_room_leave_bytes(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    room_fragment: &str,
+    sender: &str,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let (issuer, payload) = verifier(runtime).verify_any(bytes).await?;
+    if text_field(&payload, "intent") == Some("traverse") {
+        return source_room_leave_intent(
+            runtime,
+            root,
+            room_fragment,
+            sender,
+            issuer,
+            payload,
+            bytes,
+        )
+        .await;
+    }
+    if map_get(&payload, "destination").is_some() {
+        return source_room_leave_approval(runtime, root, room_fragment, sender, issuer, payload)
+            .await;
+    }
+    error_tuple("unrecognised :leave statement")
+}
+
+async fn source_room_leave_intent(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    room_fragment: &str,
+    sender: &str,
+    issuer: String,
+    payload: CborValue,
+    intent_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let intent = parse_intent(issuer, payload)?;
+    if intent.did != sender {
+        return error_tuple("intent did does not match msg.from");
+    }
+    let room_url = room_actor_url(&runtime.runtime_did, room_fragment);
+    if intent.source.as_deref() != Some(room_url.as_str()) {
+        return error_tuple("intent source does not name this room");
+    }
+    if !is_full_did_url(&intent.passage) {
+        return error_tuple("intent passage must be a full DID-URL");
+    }
+
+    let (room_url_check, child_ctx, passage_url) = {
+        let guard = root.lock().await;
+        let Some(room) = guard.room_snapshot(room_fragment) else {
+            return error_tuple("entity not found");
+        };
+        if !room.has_passage_exit_for(&intent.passage, &runtime.runtime_did) {
+            return error_tuple("passage is not registered in this room's exits");
+        }
+        let Some(record) = room
+            .presence
+            .iter()
+            .find(|presence| presence.did == intent.did)
+        else {
+            return error_tuple("traveller is not present in this room");
+        };
+        if let Some(presence_rev) = intent.presence_rev {
+            if presence_rev != record.rev {
+                return error_tuple("stale presence revision");
+            }
+        }
+        let room_url = room_actor_url(&runtime.runtime_did, room_fragment);
+        let child = child_ctx_for_presence(&room_url, record, None);
+        (room_url, child, intent.passage.clone())
+    };
+
+    let attestation_fields = ctx_map(vec![
+        ("location", ctext(&room_url_check)),
+        ("checkedAt", cuint(now_secs())),
+        ("child", child_ctx),
+        ("intent", cbytes(intent_bytes)),
+    ]);
+    let attestation = sign_statement(&runtime.signing_key, &room_url_check, &attestation_fields)?;
+    let term_value = term(":traverse", vec![cbytes(&attestation)]);
+    if let Err(error) = send_term(runtime, &room_url_check, &passage_url, &term_value).await {
+        return error_tuple(format!("failed to forward attestation to passage: {error}"));
+    }
+    ok_tuple(ctext("accepted"))
+}
+
+async fn source_room_leave_approval(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    room_fragment: &str,
+    sender: &str,
+    issuer: String,
+    payload: CborValue,
+) -> Result<Vec<u8>> {
+    if issuer != sender {
+        return error_tuple("approval issuer does not match msg.from");
+    }
+    let room_url = room_actor_url(&runtime.runtime_did, room_fragment);
+    let destination = text_field(&payload, "destination")
+        .ok_or_else(|| anyhow!("approval is missing destination"))?;
+    if !is_full_did_url(destination) {
+        return error_tuple("approval destination must be a full room DID-URL");
+    }
+    if require_unexpired(&payload).is_err() {
+        return error_tuple("approval has expired");
+    }
+    if payload_has_field(&payload, "user") {
+        return error_tuple("house-vouched removal is not supported by this runtime");
+    }
+    let Some(attestation_bytes) = bytes_field(&payload, "attestation") else {
+        return error_tuple("approval is missing its attestation proof");
+    };
+    let (att_issuer, att_payload) = verifier(runtime).verify_local(attestation_bytes)?;
+    if att_issuer != room_url {
+        return error_tuple("attestation issuer does not match this room");
+    }
+    if text_field(&att_payload, "location") != Some(room_url.as_str()) {
+        return error_tuple("attestation location does not match this room");
+    }
+    require_fresh_timestamp(&att_payload, "checkedAt")?;
+    let Some(intent_bytes) = bytes_field(&att_payload, "intent") else {
+        return error_tuple("attestation is missing embedded intent");
+    };
+    let intent = verify_intent_bytes(runtime, intent_bytes).await?;
+    if intent.source.as_deref() != Some(room_url.as_str()) {
+        return error_tuple("attested intent source does not name this room");
+    }
+    if intent.passage != sender {
+        return error_tuple("attested intent passage does not match msg.from");
+    }
+    let Some(child) = map_field(&att_payload, "child") else {
+        return error_tuple("attestation is missing child ctx");
+    };
+    if child_identity(child).as_deref() != Some(intent.did.as_str()) {
+        return error_tuple("attested child does not belong to the intent traveller");
+    }
+
+    let mut guard = root.lock().await;
+    let Some(room) = guard.entity_mut(room_fragment) else {
+        return error_tuple("entity not found");
+    };
+    if !room.has_passage_exit(&sender, &runtime.runtime_did) {
+        return error_tuple("passage is not registered in this room's exits");
+    }
+    if let Some(att_rev) = child_rev(child) {
+        if let Some(current) = room.presence.get(&intent.did) {
+            if current.rev != att_rev {
+                return error_tuple("stale attestation revision; traveller not removed");
+            }
+        }
+    }
+    room.leave(&intent.did);
+    Ok(encode_cbor(&ctext(":ok"))?)
+}
+
+fn payload_has_field(payload: &CborValue, key: &str) -> bool {
+    map_get(payload, key).is_some()
+}
+
+trait RoomSnapshotExt {
+    fn has_passage_exit_for(&self, passage_url: &str, runtime_did: &str) -> bool;
+}
+
+impl RoomSnapshotExt for RoomSnapshot {
+    fn has_passage_exit_for(&self, passage_url: &str, runtime_did: &str) -> bool {
+        self.exits
+            .iter()
+            .any(|exit| format!("{runtime_did}{}", exit.fragment) == passage_url)
+    }
+}
+
+async fn handle_room_passage_enter(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    room_fragment: &str,
+    sender: &str,
+    approval_bytes: &[u8],
+    _redirect: Option<&CborValue>,
+    _reply_to: &str,
+) -> Result<Vec<u8>> {
+    let room_url = room_actor_url(&runtime.runtime_did, room_fragment);
+    let (approval_issuer, approval) = verifier(runtime).verify_any(approval_bytes).await?;
+    if approval_issuer != sender || !is_full_did_url(sender) {
+        return error_tuple("approval does not come from a passage");
+    }
+    if require_unexpired(&approval).is_err() {
+        return error_tuple("approval has expired");
+    }
+    let destination = text_field(&approval, "destination")
+        .ok_or_else(|| anyhow!("approval is missing destination"))?;
+    if destination != room_url {
+        return error_tuple("approval names another destination");
+    }
+    let nonce = text_field(&approval, "nonce").map(str::to_string);
+    let has_att = map_get(&approval, "attestation").is_some();
+    let has_user = map_get(&approval, "user").is_some();
+    if has_att == has_user {
+        return error_tuple("approval must carry exactly one of attestation or user");
+    }
+
+    let (proof_child, source_location) = if has_att {
+        let attestation_bytes = bytes_field(&approval, "attestation")
+            .ok_or_else(|| anyhow!("approval attestation is not bytes"))?;
+        let (att_issuer, att_payload) = verifier(runtime).verify_any(attestation_bytes).await?;
+        require_fresh_timestamp(&att_payload, "checkedAt")?;
+        let location = text_field(&att_payload, "location")
+            .ok_or_else(|| anyhow!("attestation is missing location"))?
+            .to_string();
+        if !is_full_did_url(&location) || att_issuer != location {
+            return error_tuple("attestation issuer and location must match the source room");
+        }
+        let intent_bytes = bytes_field(&att_payload, "intent")
+            .ok_or_else(|| anyhow!("attestation is missing intent"))?;
+        let intent = verify_intent_bytes(runtime, intent_bytes).await?;
+        if intent.passage != sender {
+            return error_tuple("attestation intent passage does not match msg.from");
+        }
+        if intent.source.as_deref() != Some(location.as_str()) {
+            return error_tuple("attestation intent source does not match location");
+        }
+        let Some(child) = map_field(&att_payload, "child") else {
+            return error_tuple("attestation is missing child ctx");
+        };
+        if child_identity(child).as_deref() != Some(intent.did.as_str()) {
+            return error_tuple("attested child does not belong to traveller");
+        }
+        (child.clone(), location)
+    } else {
+        let user_bytes =
+            bytes_field(&approval, "user").ok_or_else(|| anyhow!("approval user is not bytes"))?;
+        let (house_issuer, user_payload) = verifier(runtime).verify_any(user_bytes).await?;
+        if !is_full_did_url(&house_issuer) {
+            return error_tuple("user ctx issuer must be a house DID-URL");
+        }
+        require_unexpired(&user_payload)?;
+        require_fresh_timestamp(&user_payload, "checkedAt")?;
+        let location = text_field(&user_payload, "location")
+            .ok_or_else(|| anyhow!("user ctx is missing location"))?
+            .to_string();
+        if !is_full_did_url(&location) {
+            return error_tuple("user ctx location must be a full room DID-URL");
+        }
+        let intent_bytes = bytes_field(&user_payload, "intent")
+            .ok_or_else(|| anyhow!("user ctx is missing intent"))?;
+        let intent = verify_intent_bytes(runtime, intent_bytes).await?;
+        if intent.passage != sender {
+            return error_tuple("user ctx intent passage does not match msg.from");
+        }
+        let subject = text_field(&user_payload, "subject")
+            .ok_or_else(|| anyhow!("user ctx is missing subject"))?;
+        if subject != intent.did {
+            return error_tuple("user ctx subject does not match traveller");
+        }
+        let Some(child) = map_field(&user_payload, "child") else {
+            return error_tuple("user ctx is missing child ctx");
+        };
+        if child_identity(child).as_deref() != Some(intent.did.as_str()) {
+            return error_tuple("user ctx child does not belong to traveller");
+        }
+        (child.clone(), location)
+    };
+    let _ = source_location;
+
+    // Re-extract the intent to obtain the traveller and presentation hints.
+    let (_traveller, intent_payload) =
+        extract_intent_from_proof(runtime, &approval, has_att).await?;
+    let id_key = format!(
+        "{}|{}|{}",
+        intent_payload.issuer, intent_payload.did, intent_payload.traverse_id
+    );
+
+    let mut guard = root.lock().await;
+    let Some(room) = guard.entity_mut(room_fragment) else {
+        return error_tuple("entity not found");
+    };
+    if room.is_locked() {
+        return error_tuple("room is locked");
+    }
+    if !room.policy.can_enter(&intent_payload.did)
+        && room.owner() != Some(intent_payload.did.as_str())
+    {
+        return error_tuple("entry denied by room policy");
+    }
+    if let Some(existing) = room.traversal_commits.get(&id_key).cloned() {
+        let ctx = stored_child_ctx(runtime, room_fragment, &existing);
+        let commit = sign_commit(runtime, &room_url, approval_bytes, &ctx, true, None)?;
+        return ok_tuple(cbytes(&commit));
+    }
+    if let Some(nonce) = &nonce {
+        if room.consumed_nonces.contains(nonce) {
+            return error_tuple("approval nonce has already been consumed");
+        }
+    }
+
+    let mut record = PresenceRecord::h00man(
+        &intent_payload.did,
+        text_field(&intent_payload.payload, "nick")
+            .or_else(|| text_field(&intent_payload.payload, "name"))
+            .unwrap_or(""),
+        1,
+    );
+    if let Some(kind) = text_field(&proof_child, "kind") {
+        record.kind = kind.to_string();
+    }
+    if let Some(protocol) = text_field(&proof_child, "protocol") {
+        record.protocol = protocol.to_string();
+    }
+    for field in ["name", "nick", "description"] {
+        if let Some(value) = text_field(&proof_child, field) {
+            match field {
+                "name" => record.name = value.to_string(),
+                "nick" => {
+                    record.nick = value.to_string();
+                    record.ctx = value.to_string();
+                }
+                "description" => record.description = value.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if let Some(nick) = text_field(&intent_payload.payload, "nick") {
+        record.nick = nick.to_string();
+        record.ctx = nick.to_string();
+    }
+    if let Some(visible) = text_field(&proof_child, "visible") {
+        record.visible = visible != "false";
+    }
+    let record = room.commit_child(record);
+    let ctx = stored_child_ctx(runtime, room_fragment, &record);
+    let commit = sign_commit(runtime, &room_url, approval_bytes, &ctx, false, None)?;
+    room.traversal_commits.insert(id_key, record);
+    if let Some(nonce) = nonce {
+        room.consumed_nonces.insert(nonce);
+    }
+    ok_tuple(cbytes(&commit))
+}
+
+fn sign_commit(
+    runtime: &RpcRuntime,
+    room_url: &str,
+    approval_bytes: &[u8],
+    ctx: &CborValue,
+    repeat: bool,
+    redirect: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let mut fields = vec![
+        ("commit", ctext("traverse")),
+        ("approval", cbytes(approval_bytes)),
+        ("ctx", ctx.clone()),
+        ("committedAt", cuint(now_secs())),
+    ];
+    if repeat {
+        fields.push(("repeat", cbool(true)));
+    }
+    if let Some(redirect) = redirect {
+        fields.push(("redirect", cbytes(redirect)));
+    }
+    sign_statement(&runtime.signing_key, room_url, &ctx_map(fields))
+}
+
+async fn extract_intent_from_proof(
+    runtime: &RpcRuntime,
+    approval: &CborValue,
+    has_att: bool,
+) -> Result<(String, ParsedIntent)> {
+    let proof_bytes = if has_att {
+        bytes_field(approval, "attestation").ok_or_else(|| anyhow!("missing attestation"))?
+    } else {
+        bytes_field(approval, "user").ok_or_else(|| anyhow!("missing user ctx"))?
+    };
+    let (_issuer, proof_payload) = verifier(runtime).verify_any(proof_bytes).await?;
+    let intent_bytes =
+        bytes_field(&proof_payload, "intent").ok_or_else(|| anyhow!("proof is missing intent"))?;
+    let intent = verify_intent_bytes(runtime, intent_bytes).await?;
+    Ok((intent.did.clone(), intent))
+}
+
+async fn handle_passage_message(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    passage_fragment: &str,
+    sender: &str,
+    message_id: &str,
+    verb: &str,
+    raw_args: &[CborValue],
+) -> Result<()> {
+    let passage_url = room_actor_url(&runtime.runtime_did, passage_fragment);
+    let payload = match verb {
+        ":ends?" => {
+            let guard = root.lock().await;
+            let Some(passage) = guard.find_passage(passage_fragment) else {
+                return send_reply(
+                    runtime,
+                    &passage_url,
+                    sender,
+                    message_id,
+                    &error_tuple("passage not found")?,
+                )
+                .await;
+            };
+            let endpoints = passage
+                .endpoints
+                .iter()
+                .map(|endpoint| ctext(endpoint))
+                .collect::<Vec<_>>();
+            ok_tuple(CborValue::Array(endpoints))?
+        }
+        ":endpoint" => {
+            let room = raw_text(raw_args, 0).unwrap_or_default();
+            let remove = raw_text(raw_args, 1) == Some("remove");
+            if room.is_empty() || room != sender {
+                error_tuple(":endpoint caller must equal the room DID-URL")?
+            } else {
+                let mut guard = root.lock().await;
+                let Some(passage) = guard.passage_mut(passage_fragment) else {
+                    return send_reply(
+                        runtime,
+                        &passage_url,
+                        sender,
+                        message_id,
+                        &error_tuple("passage not found")?,
+                    )
+                    .await;
+                };
+                if remove {
+                    passage.remove_endpoint(room);
+                } else {
+                    passage.add_endpoint(room);
+                }
+                encode_cbor(&ctext(":ok"))?
+            }
+        }
+        ":locked?" => {
+            let guard = root.lock().await;
+            let locked = guard
+                .find_passage(passage_fragment)
+                .map(|passage| passage.is_locked())
+                .unwrap_or(false);
+            ok_tuple(ctext(if locked { "true" } else { "false" }))?
+        }
+        ":lock" => {
+            let secret = raw_text(raw_args, 0).map(str::to_string);
+            let mut guard = root.lock().await;
+            let allowed = guard.find_passage(passage_fragment).is_some_and(|passage| {
+                passage.owner.as_deref() == Some(sender)
+                    || passage.endpoints.iter().any(|endpoint| endpoint == sender)
+            });
+            if !allowed {
+                error_tuple("only the owner or an endpoint room may lock the passage")?
+            } else if let Some(passage) = guard.passage_mut(passage_fragment) {
+                if let Some(secret) = secret {
+                    if !secret.is_empty() {
+                        passage.lock_secret = secret;
+                    }
+                } else if passage.lock_secret.is_empty() {
+                    passage.lock_secret = nanoid::nanoid!(12);
+                }
+                encode_cbor(&ctext(":ok"))?
+            } else {
+                error_tuple("passage not found")?
+            }
+        }
+        ":unlock" => {
+            let secret = raw_text(raw_args, 0).unwrap_or_default();
+            let mut guard = root.lock().await;
+            if let Some(passage) = guard.passage_mut(passage_fragment) {
+                if secret == passage.lock_secret || secret.is_empty() && !passage.is_locked() {
+                    passage.lock_secret.clear();
+                    encode_cbor(&ctext(":ok"))?
+                } else {
+                    error_tuple("wrong unlock secret")?
+                }
+            } else {
+                error_tuple("passage not found")?
+            }
+        }
+        ":message" => {
+            let slot = raw_text(raw_args, 0).unwrap_or_default().to_string();
+            let text = raw_text(raw_args, 1).unwrap_or_default().to_string();
+            const SLOTS: &[&str] = &["leave", "oleave", "arrive", "oarrive", "nogo", "onogo"];
+            let mut guard = root.lock().await;
+            let allowed = guard.find_passage(passage_fragment).is_some_and(|passage| {
+                passage.owner.as_deref() == Some(sender)
+                    || passage.endpoints.iter().any(|endpoint| endpoint == sender)
+            });
+            if !allowed || !SLOTS.contains(&slot.as_str()) {
+                error_tuple("unknown slot or caller not allowed")?
+            } else if let Some(passage) = guard.passage_mut(passage_fragment) {
+                passage.texts.insert(slot, text);
+                encode_cbor(&ctext(":ok"))?
+            } else {
+                error_tuple("passage not found")?
+            }
+        }
+        ":kind?" => ok_tuple(ctext("/ma/passage/0.0.1"))?,
+        ":name?" | ":nick?" | ":description?" | ":look" | ":about" => {
+            let guard = root.lock().await;
+            let Some(passage) = guard.find_passage(passage_fragment) else {
+                return send_reply(
+                    runtime,
+                    &passage_url,
+                    sender,
+                    message_id,
+                    &error_tuple("passage not found")?,
+                )
+                .await;
+            };
+            let text = match verb {
+                ":name?" | ":nick?" => passage
+                    .texts
+                    .get("name")
+                    .cloned()
+                    .unwrap_or_else(|| passage.fragment.clone()),
+                ":description?" | ":look" | ":about" => format!(
+                    "A passage between {} endpoints ({}).",
+                    passage.endpoints.len(),
+                    if passage.is_locked() {
+                        "locked"
+                    } else {
+                        "unlocked"
+                    }
+                ),
+                _ => String::new(),
+            };
+            ok_tuple(ctext(&text))?
+        }
+        ":fill" => {
+            let Some(CborValue::Bytes(request_bytes)) = raw_args.first() else {
+                return send_reply(
+                    runtime,
+                    &passage_url,
+                    sender,
+                    message_id,
+                    &error_tuple(":fill on a passage requires a signed fill-request")?,
+                )
+                .await;
+            };
+            let verified = verifier(runtime).verify_any(request_bytes).await;
+            match verified {
+                Ok((request_issuer, request_payload))
+                    if text_field(&request_payload, "fill") == Some("passage")
+                        && text_field(&request_payload, "passage")
+                            == Some(passage_url.as_str())
+                        && require_unexpired(&request_payload).is_ok() =>
+                {
+                    let (allowed, endpoints) = {
+                        let guard = root.lock().await;
+                        match guard.find_passage(passage_fragment) {
+                            Some(passage) => (
+                                passage.owner.as_deref() == Some(request_issuer.as_str())
+                                    || passage
+                                        .initial_endpoints
+                                        .iter()
+                                        .any(|endpoint| endpoint == &request_issuer),
+                                passage.endpoints.clone(),
+                            ),
+                            None => (false, Vec::new()),
+                        }
+                    };
+                    if !allowed {
+                        error_tuple("only the owner or an initial endpoint may fill the passage")?
+                    } else {
+                        let broadcast_fields = ctx_map(vec![
+                            ("fill", ctext("passage")),
+                            ("passage", ctext(&passage_url)),
+                            ("request", cbytes(request_bytes)),
+                            ("checkedAt", cuint(now_secs())),
+                            ("expiresAt", cuint(now_secs() + 60)),
+                        ]);
+                        let broadcast =
+                            sign_statement(&runtime.signing_key, &passage_url, &broadcast_fields)?;
+                        root.lock().await.remove_passage(passage_fragment);
+                        let notice = term(":fill", vec![cbytes(&broadcast)]);
+                        for endpoint in endpoints {
+                            if endpoint != passage_url {
+                                let _ = send_term(runtime, &passage_url, &endpoint, &notice).await;
+                            }
+                        }
+                        encode_cbor(&ctext(":ok"))?
+                    }
+                }
+                _ => error_tuple("invalid fill-request")?,
+            }
+        }
+        ":traversal?" => error_tuple("none")?,
+        ":resume" => error_tuple("no traversal record")?,
+        ":traverse" => {
+            let Some(CborValue::Bytes(statement)) = raw_args.first() else {
+                return send_reply(
+                    runtime,
+                    &passage_url,
+                    sender,
+                    message_id,
+                    &error_tuple(":traverse requires a COSE statement")?,
+                )
+                .await;
+            };
+            match start_passage_traverse(runtime, root, passage_fragment, sender, statement).await {
+                Ok(()) => encode_cbor(&ctext(":ok"))?,
+                Err(error) => error_tuple(error.to_string())?,
+            }
+        }
+        _ => error_tuple(format!("unknown passage command '{verb}'"))?,
+    };
+    send_reply(runtime, &passage_url, sender, message_id, &payload).await
+}
+
+async fn start_passage_traverse(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    passage_fragment: &str,
+    sender: &str,
+    statement: &[u8],
+) -> Result<()> {
+    let passage_url = room_actor_url(&runtime.runtime_did, passage_fragment);
+    let (outer_issuer, outer_payload) = verifier(runtime).verify_any(statement).await?;
+    if text_field(&outer_payload, "intent") == Some("traverse") {
+        return Err(anyhow!(
+            "direct traversal intent requires a house-enabled passage"
+        ));
+    }
+    if outer_issuer != sender {
+        return Err(anyhow!("traverse sender does not match statement issuer"));
+    }
+    require_fresh_timestamp(&outer_payload, "checkedAt")?;
+    let location = text_field(&outer_payload, "location")
+        .ok_or_else(|| anyhow!("attestation is missing location"))?
+        .to_string();
+    if outer_issuer != location {
+        return Err(anyhow!("attestation issuer does not match location"));
+    }
+    let intent_bytes = bytes_field(&outer_payload, "intent")
+        .ok_or_else(|| anyhow!("attestation is missing embedded intent"))?
+        .to_vec();
+    let intent = verify_intent_bytes(runtime, &intent_bytes).await?;
+    if intent.passage != passage_url {
+        return Err(anyhow!("intent passage does not match this passage"));
+    }
+    if intent.source.as_deref() != Some(location.as_str()) {
+        return Err(anyhow!("intent source does not match attestation location"));
+    }
+    if let Some(child) = map_field(&outer_payload, "child") {
+        if child_identity(child).as_deref() != Some(intent.did.as_str()) {
+            return Err(anyhow!("attested child does not belong to traveller"));
+        }
+    } else {
+        return Err(anyhow!("attestation is missing child ctx"));
+    }
+
+    let passage = {
+        let guard = root.lock().await;
+        guard
+            .find_passage(passage_fragment)
+            .cloned()
+            .ok_or_else(|| anyhow!("passage not found"))?
+    };
+    if passage.is_locked() {
+        return Err(anyhow!("passage is locked"));
+    }
+    if !passage
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint == &location)
+    {
+        return Err(anyhow!("attestation issuer is not a known endpoint"));
+    }
+    let candidates = passage
+        .endpoints
+        .iter()
+        .filter(|endpoint| **endpoint != location)
+        .cloned()
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Err(anyhow!("passage has no destination endpoint"));
+    }
+    let choice = stable_choice(&intent.traverse_id, candidates.len());
+    let destination = candidates[choice].clone();
+    let nonce = nanoid::nanoid!(16);
+    let approval_fields = ctx_map(vec![
+        ("destination", ctext(&destination)),
+        ("checkedAt", cuint(now_secs())),
+        ("expiresAt", cuint(now_secs() + APPROVAL_LIFETIME_SECS)),
+        ("nonce", ctext(&nonce)),
+        ("attestation", cbytes(statement)),
+    ]);
+    let approval = sign_statement(&runtime.signing_key, &passage_url, &approval_fields)?;
+
+    let runtime = runtime.clone();
+    let root = root.clone();
+    let traveller = intent.did.clone();
+    let passage_url_owned = passage_url.clone();
+    let approval_for_task = approval.clone();
+    let statement_for_record = statement.to_vec();
+    let _ = (statement_for_record, nonce);
+    tokio::spawn(async move {
+        let result = route_passage_traversal(
+            &runtime,
+            &root,
+            &passage_url_owned,
+            &location,
+            &destination,
+            &traveller,
+            &approval_for_task,
+        )
+        .await;
+        if let Err(error) = result {
+            warn!(passage = %passage_url_owned, error = %error, "passage traversal failed");
+            let _ = send_term(
+                &runtime,
+                &passage_url_owned,
+                &traveller,
+                &term(":error", vec![ctext(&error.to_string())]),
+            )
+            .await;
+        }
+    });
+    Ok(())
+}
+
+fn stable_choice(seed: &str, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in seed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % len
+}
+
+async fn route_passage_traversal(
+    runtime: &RpcRuntime,
+    root: &Arc<tokio::sync::Mutex<RootActor>>,
+    passage_url: &str,
+    source_location: &str,
+    destination: &str,
+    traveller: &str,
+    approval: &[u8],
+) -> Result<()> {
+    let enter = term(":enter", vec![cbytes(approval)]);
+    let reply = send_term_with_reply(
+        runtime,
+        passage_url,
+        destination,
+        &enter,
+        std::time::Duration::from_secs(15),
+    )
+    .await?;
+    let (verb, _args, raw_args) = {
+        let (_, payload) = decode_content(&reply.content).context("decoding destination reply")?;
+        let cbor: CborValue = ciborium::de::from_reader(&mut &payload[..])
+            .context("decoding destination reply term")?;
+        parse_term(&cbor)?
+    };
+    if verb != ":ok" {
+        let reason = raw_args
+            .first()
+            .and_then(|value| match value {
+                CborValue::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "destination refused traversal".to_string());
+        return Err(anyhow!(reason));
+    }
+    let Some(CborValue::Bytes(commit_bytes)) = raw_args.first() else {
+        return Err(anyhow!("destination reply did not include a commit"));
+    };
+    let (commit_issuer, commit) = verifier(runtime).verify_any(commit_bytes).await?;
+    if commit_issuer != destination {
+        return Err(anyhow!("commit issuer does not match destination"));
+    }
+    require_statement(&commit, "commit", "traverse")?;
+    let Some(embedded_approval) = bytes_field(&commit, "approval") else {
+        return Err(anyhow!("commit is missing approval"));
+    };
+    if embedded_approval != approval {
+        return Err(anyhow!("commit approval does not match the sent approval"));
+    }
+    let Some(ctx) = map_field(&commit, "ctx") else {
+        return Err(anyhow!("commit is missing committed ctx"));
+    };
+    if text_field(ctx, "parent") != Some(destination) {
+        return Err(anyhow!("commit ctx parent does not match destination"));
+    }
+    if child_identity(ctx).as_deref() != Some(traveller) {
+        return Err(anyhow!("commit ctx actor does not match traveller"));
+    }
+
+    // Remove the traveller from the source room only after a verified commit.
+    let leave = term(":leave", vec![cbytes(approval)]);
+    if let Err(error) = send_term(runtime, passage_url, source_location, &leave).await {
+        warn!(error = %error, source = %source_location, "failed to send source removal");
+    }
+
+    // Relay the committed ctx and commit to the traveller.
+    let child = term(":child", vec![ctx.clone(), cbytes(commit_bytes)]);
+    send_term(runtime, passage_url, traveller, &child).await?;
+
+    // Optional narration: if the passage has an `arrive`/`oarrive` text,
+    // narrate it to the destination room; the room broadcasts it.
+    let narrate = {
+        let guard = root.lock().await;
+        guard
+            .find_passage(
+                passage_url
+                    .split('#')
+                    .nth(1)
+                    .map(|f| format!("#{f}"))
+                    .as_deref()
+                    .unwrap_or_default(),
+            )
+            .and_then(|passage| passage.texts.get("oarrive").cloned())
+    };
+    if let Some(text) = narrate {
+        if !bool_field(&commit, "repeat").unwrap_or(false) {
+            let narrate_term = term(":narrate", vec![ctext(&text), cbytes(approval)]);
+            let _ = send_term(runtime, passage_url, destination, &narrate_term).await;
+            let _ = send_term(runtime, passage_url, source_location, &narrate_term).await;
+        }
+    }
     Ok(())
 }
 
