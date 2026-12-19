@@ -287,9 +287,9 @@ async fn handle_rpc_message(
                         } else if raw_arg(&raw_args, 1).is_some() && !caller_is_owner {
                             error_tuple("only owners may set root props")?
                         } else {
-                            let value = raw_text(&raw_args, 1).unwrap_or("");
+                            let value = raw_text_rest(&raw_args, 1);
                             if raw_arg(&raw_args, 1).is_some() {
-                                guard.set_root_prop(key, value);
+                                guard.set_root_prop(key, &value);
                                 encode_cbor(&ctext(":ok"))?
                             } else {
                                 ok_tuple(ctext(guard.root_prop(key).unwrap_or("(unset)")))?
@@ -817,8 +817,8 @@ async fn handle_rpc_message(
                                 {
                                     error_tuple("only the room owner may set props")
                                 } else {
-                                    let value = raw_text(&raw_args, 1).unwrap_or("");
-                                    room.set_prop(key, value);
+                                    let value = raw_text_rest(&raw_args, 1);
+                                    room.set_prop(key, &value);
                                     encode_cbor(&ctext(":ok"))
                                 }
                             }
@@ -1106,6 +1106,21 @@ fn raw_text(args: &[CborValue], index: usize) -> Option<&str> {
         CborValue::Text(text) => Some(text.as_str()),
         _ => None,
     }
+}
+
+/// Join every text argument from `start` onward with single spaces. RPC
+/// callers send multi-word values as separate text arguments, so `:prop
+/// description here? as some words` must not discard everything after the
+/// first word.
+fn raw_text_rest(args: &[CborValue], start: usize) -> String {
+    args.iter()
+        .skip(start)
+        .filter_map(|item| match item {
+            CborValue::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The `:traverse` payload is `[{did, parent}, …]`; `parse_term` drops
@@ -2559,6 +2574,18 @@ mod tests {
         let pending = tokio::sync::Mutex::new(HashMap::new());
         let routed = route_incoming(&pending, message_with_reply(None)).await;
         assert!(routed.is_some());
+    }
+
+    #[test]
+    fn raw_text_rest_joins_multi_word_values() {
+        let args = vec![
+            ctext("description"),
+            ctext("Bahners"),
+            ctext("testing"),
+            ctext("channel."),
+        ];
+        assert_eq!(raw_text_rest(&args, 1), "Bahners testing channel.");
+        assert_eq!(raw_text_rest(&args[..1], 1), "");
     }
 
     #[test]
