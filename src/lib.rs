@@ -375,6 +375,48 @@ acl_file: transport.acl.yaml
     }
 
     #[test]
+    fn irc_auto_connect_is_owner_settable_without_connecting() {
+        let owner = "did:ma:owner";
+        let visitor = "did:ma:visitor";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.concourse_command(owner, "dig north to lounge")
+            .expect("dig lounge");
+        root.room_command(owner, "lounge", ":irc-server irc://127.0.0.1:6667")
+            .expect("set server");
+        root.room_command(owner, "lounge", ":irc-channel #chan")
+            .expect("set channel");
+
+        assert_eq!(
+            root.room_command(owner, "lounge", ":irc-auto-connect")
+                .expect("read auto_connect"),
+            "off"
+        );
+        assert!(root
+            .room_command(visitor, "lounge", ":irc-auto-connect on")
+            .is_err());
+        assert_eq!(
+            root.room_command(owner, "lounge", ":irc-auto-connect on")
+                .expect("enable auto_connect"),
+            "auto_connect on"
+        );
+        {
+            let lounge = root.entity_mut("lounge").expect("lounge");
+            assert!(lounge.irc.as_ref().expect("binding").auto_connect);
+            assert!(!lounge.irc_active, "auto_connect must not connect now");
+        }
+        assert_eq!(
+            root.room_command(owner, "lounge", ":irc-auto-connect")
+                .expect("read auto_connect"),
+            "on"
+        );
+        assert_eq!(
+            root.room_command(owner, "lounge", ":irc-auto-connect off")
+                .expect("disable auto_connect"),
+            "auto_connect off"
+        );
+    }
+
+    #[test]
     fn only_owners_can_toggle_irc_connection() {
         let owner = "did:ma:owner";
         let visitor = "did:ma:visitor";

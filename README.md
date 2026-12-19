@@ -46,6 +46,8 @@ The HTTP endpoint includes permissive CORS headers (`OPTIONS`, `GET`, `POST`) so
   - `:dig <direction> [to <room-or-room-url>] [back <direction>]` creates a
     `#passage-…` actor and destination room, registers the room `exits` map
     entries, and broadcasts `[:event, :dig, <child-ctx>, <direction>]`.
+    `:dig <passage-did-url> <name...>` rebinds an existing passage under a new
+    local exit name without broadcasting `:dig`.
   - Passages answer `:ends?`, `:endpoint`, `:lock`/`:unlock`/`:locked?`,
     `:message`, `:look`, and `:traverse`.
   - Attested (no-house) traversal uses ML-DSA-65 COSE_Sign1 statements for the
@@ -166,7 +168,9 @@ Use lambda-ma room commands there, for example:
 (and a new private destination room when `to` names one that does not exist).
 The room's `exits` map points the local direction name at the passage DID-URL;
 `:fill <direction>` removes the local exit and ends the passage. `:exit <name>
-<passage-did-url>` registers an existing passage.
+<passage-did-url>` registers an existing passage, and `dig <passage-did-url>
+<name...>` rebinds an existing passage under a new local name, dropping the
+previous local name for that passage (one local name per passage per room).
 A room can be bound to one IRC channel; the channel is then the
 room, not a single relay persona:
 
@@ -185,6 +189,11 @@ room, not a single relay persona:
 - On startup, a room whose persisted binding has `auto_connect: true` is
   activated again, so the first occupant to enter joins the channel
   automatically.
+- `:irc-auto-connect [on|off]` is the explicit owner-only control for that
+  persisted flag: with no argument it reports `on`/`off`; `on` requires the
+  server and channel to be set and does not connect the current session;
+  `off` only disables reconnection at startup. `:irc-connect` still sets
+  `auto_connect: true`, and `:irc-disconnect` sets `auto_connect: false`.
 
 While connected, `:say`/`:emote` go to the IRC channel under the caller's own
 nick, and channel speech from both ma actors and IRC users is broadcast back
@@ -228,7 +237,8 @@ inside the room with:
 
 - `:config` — show the room's configuration: name, owner, lock status, and
   the IRC binding (`server`, `channel`, `auto_connect`, `active`; a password is
-  only reported as `(set)`).
+  only reported as `(set)`). Set `auto_connect` with `:irc-auto-connect on|off`
+  (owner only).
 - `:prop <key>` — read a prop's value.
 - `:prop <key> <value>` — set a prop (the room owner or a runtime owner).
 - `:owner <did>` — set the room's own owner (runtime owners only).

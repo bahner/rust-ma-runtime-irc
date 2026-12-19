@@ -163,7 +163,7 @@ async fn run_runtime(
     let entity_count = state.root.lock().await.entities().count();
     info!(entities = entity_count, "initial entity count");
     info!("hint: connect with ma-operator and enter #concourse");
-    info!("hint: 'dig room' enters or creates it; then :irc-server and :irc-channel, then :irc-connect — every occupant joins the channel as themselves");
+    info!("hint: 'dig room' enters or creates it; then :irc-server and :irc-channel, then :irc-connect — auto_connect is persisted and active rooms rejoin on startup");
 
     if cli.no_status_server {
         warn!("status server disabled by --no-status-server");

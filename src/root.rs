@@ -835,7 +835,7 @@ impl RootActor {
         };
 
         format!(
-            "Welcome to #concourse\nUse dig <direction> [to <room-or-did-url>] [back <direction>] to build a passage.\nRemove a local exit with fill <direction>; register an existing passage with exit <name> <passage-did-url>.\nSet room description: describe <room> <text_with_underscores>\nDelete room: delete <name>\nShow room ctx: ctx <room>\nList room exits: exits\nInside a room: :config, :prop <key> [value], :owner <did>, :unlock [secret], :dig, :fill, and IRC config with :irc-server, :irc-channel, then :irc-connect (owners only).\nKnown rooms: {exits_text}"
+            "Welcome to #concourse\nUse dig <direction> [to <room-or-did-url>] [back <direction>] to build a passage, or dig <passage-did-url> <name...> to rebind a local exit.\nRemove a local exit with fill <direction>; register an existing passage with exit <name> <passage-did-url>.\nSet room description: describe <room> <text_with_underscores>\nDelete room: delete <name>\nShow room ctx: ctx <room>\nList room exits: exits\nInside a room: :config, :prop <key> [value], :owner <did>, :unlock [secret], :dig, :fill, and IRC config with :irc-server, :irc-channel, :irc-auto-connect, then :irc-connect (owners only).\nKnown rooms: {exits_text}"
         )
     }
 
@@ -953,8 +953,10 @@ impl RootActor {
             .to_ascii_lowercase();
 
         let is_runtime_owner = self.is_owner(caller);
-        if matches!(command.as_str(), "irc-connect" | "irc-disconnect" | "owner")
-            && !is_runtime_owner
+        if matches!(
+            command.as_str(),
+            "irc-connect" | "irc-disconnect" | "irc-auto-connect" | "owner"
+        ) && !is_runtime_owner
         {
             return Err(anyhow!("only owners may do this"));
         }
@@ -1122,6 +1124,37 @@ impl RootActor {
                 room.irc_config_mut().channel = value.clone();
                 Ok(format!("IRC channel set to {value}"))
             }
+            "irc-auto-connect" => {
+                let value = parts.next().unwrap_or("").to_ascii_lowercase();
+                if parts.next().is_some() {
+                    return Err(anyhow!("usage: :irc-auto-connect [on|off]"));
+                }
+                match value.as_str() {
+                    "" => Ok(room
+                        .irc
+                        .as_ref()
+                        .map(|irc| if irc.auto_connect { "on" } else { "off" })
+                        .unwrap_or("off")
+                        .to_string()),
+                    "on" | "true" | "yes" => {
+                        let binding = room.irc.as_ref().ok_or_else(|| {
+                            anyhow!("set the IRC server and channel before :irc-auto-connect")
+                        })?;
+                        binding.validate_for_join()?;
+                        if let Some(irc) = room.irc.as_mut() {
+                            irc.auto_connect = true;
+                        }
+                        Ok("auto_connect on".to_string())
+                    }
+                    "off" | "false" | "no" => {
+                        if let Some(irc) = room.irc.as_mut() {
+                            irc.auto_connect = false;
+                        }
+                        Ok("auto_connect off".to_string())
+                    }
+                    _ => Err(anyhow!("usage: :irc-auto-connect [on|off]")),
+                }
+            }
             "irc-connect" => {
                 let binding = room
                     .irc
@@ -1147,7 +1180,7 @@ impl RootActor {
                 Ok(format!("left {}", room.name()))
             }
             other => Err(anyhow!(
-                "unknown room command '{other}' (try: look, config, exits, say, emote, prop, owner, unlock, irc-server, irc-channel, irc-connect, irc-disconnect, leave)"
+                "unknown room command '{other}' (try: look, config, exits, say, emote, prop, owner, unlock, irc-server, irc-channel, irc-connect, irc-disconnect, irc-auto-connect, leave)"
             )),
         }
     }
