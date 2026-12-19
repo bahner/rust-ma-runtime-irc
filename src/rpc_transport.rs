@@ -593,10 +593,7 @@ async fn handle_rpc_message(
                                 })
                                 .unwrap_or_else(|| ctext(&message.from))
                         };
-                        let event = term(
-                            ":event",
-                            vec![ctext(":dig"), source_ctx, ctext(&outcome.direction)],
-                        );
+                        let event = event_term(":dig", source_ctx, Some(&outcome.direction));
                         let presence = root
                             .lock()
                             .await
@@ -1246,8 +1243,11 @@ pub(crate) fn child_ctx_for_irc_fake(
     ])
 }
 
+/// Build a room event term in the `[:event, <verb>, <ctx>, …]` envelope.
+/// The envelope keeps room broadcasts distinct from direct `:say`/`:emote`
+/// terms, which zscheme dispatches differently.
 pub(crate) fn event_term(verb: &str, ctx: CborValue, text: Option<&str>) -> CborValue {
-    let mut items = vec![ctext(verb), ctx];
+    let mut items = vec![ctext(":event"), ctext(verb), ctx];
     if let Some(text) = text {
         items.push(ctext(text));
     }
@@ -2511,5 +2511,19 @@ mod tests {
         let pending = tokio::sync::Mutex::new(HashMap::new());
         let routed = route_incoming(&pending, message_with_reply(None)).await;
         assert!(routed.is_some());
+    }
+
+    #[test]
+    fn room_event_terms_use_the_event_envelope() {
+        let ctx = ctx_map(vec![("actor", ctext("did:ma:runtime#room-x"))]);
+        let event = event_term(":say", ctx, Some("hello"));
+        let CborValue::Array(items) = event else {
+            panic!("event term must be an array");
+        };
+        assert_eq!(items.len(), 4);
+        assert!(matches!(&items[0], CborValue::Text(value) if value == ":event"));
+        assert!(matches!(&items[1], CborValue::Text(value) if value == ":say"));
+        assert!(matches!(&items[2], CborValue::Map(_)));
+        assert!(matches!(&items[3], CborValue::Text(value) if value == "hello"));
     }
 }
