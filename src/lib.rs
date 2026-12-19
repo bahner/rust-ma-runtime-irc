@@ -363,6 +363,15 @@ acl_file: transport.acl.yaml
                 .expect("connect config"),
             "connected #ma-test on irc://127.0.0.1:6667"
         );
+
+        let config = root
+            .room_command(owner, "lounge", ":config")
+            .expect("room config");
+        assert!(config.contains("owner: did:ma:owner"));
+        assert!(config.contains("irc.server: irc://127.0.0.1:6667"));
+        assert!(config.contains("irc.channel: #ma-test"));
+        assert!(config.contains("irc.auto_connect: true"));
+        assert!(config.contains("irc.active: true"));
     }
 
     #[test]

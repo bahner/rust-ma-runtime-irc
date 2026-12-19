@@ -226,6 +226,9 @@ The library targets `.my.ctx.room`; it does not send IRC configuration to
 Rooms carry props (`name`, `description`, `owner`, `locked`, …) read and written
 inside the room with:
 
+- `:config` — show the room's configuration: name, owner, lock status, and
+  the IRC binding (`server`, `channel`, `auto_connect`, `active`; a password is
+  only reported as `(set)`).
 - `:prop <key>` — read a prop's value.
 - `:prop <key> <value>` — set a prop (the room owner or a runtime owner).
 - `:owner <did>` — set the room's own owner (runtime owners only).

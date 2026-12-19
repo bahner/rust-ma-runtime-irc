@@ -835,7 +835,7 @@ impl RootActor {
         };
 
         format!(
-            "Welcome to #concourse\nUse dig <direction> [to <room-or-did-url>] [back <direction>] to build a passage.\nRemove a local exit with fill <direction>; register an existing passage with exit <name> <passage-did-url>.\nSet room description: describe <room> <text_with_underscores>\nDelete room: delete <name>\nShow room ctx: ctx <room>\nList room exits: exits\nInside a room: :prop <key> [value], :owner <did>, :unlock [secret], :dig, :fill, and IRC config with :irc-server, :irc-channel, then :irc-connect (owners only).\nKnown rooms: {exits_text}"
+            "Welcome to #concourse\nUse dig <direction> [to <room-or-did-url>] [back <direction>] to build a passage.\nRemove a local exit with fill <direction>; register an existing passage with exit <name> <passage-did-url>.\nSet room description: describe <room> <text_with_underscores>\nDelete room: delete <name>\nShow room ctx: ctx <room>\nList room exits: exits\nInside a room: :config, :prop <key> [value], :owner <did>, :unlock [secret], :dig, :fill, and IRC config with :irc-server, :irc-channel, then :irc-connect (owners only).\nKnown rooms: {exits_text}"
         )
     }
 
@@ -1047,6 +1047,49 @@ impl RootActor {
                     Err(anyhow!("wrong unlock secret"))
                 }
             }
+            "config" => {
+                let mut lines = vec![
+                    format!("name: {}", room.name()),
+                    format!("owner: {}", room.owner().unwrap_or("(none)")),
+                    format!(
+                        "locked: {}",
+                        if room.is_locked() { "yes" } else { "no" }
+                    ),
+                ];
+                match room.irc.as_ref() {
+                    Some(binding) => {
+                        lines.push(format!(
+                            "irc.server: {}",
+                            if binding.server.is_empty() {
+                                "(unset)"
+                            } else {
+                                binding.server.as_str()
+                            }
+                        ));
+                        lines.push(format!(
+                            "irc.channel: {}",
+                            if binding.channel.is_empty() {
+                                "(unset)"
+                            } else {
+                                binding.channel.as_str()
+                            }
+                        ));
+                        lines.push(format!("irc.auto_connect: {}", binding.auto_connect));
+                        lines.push(format!("irc.active: {}", room.irc_active));
+                        if let Some(net) = binding.net.as_deref().filter(|value| !value.is_empty()) {
+                            lines.push(format!("irc.net: {net}"));
+                        }
+                        if binding.pass.as_deref().is_some_and(|value| !value.is_empty()) {
+                            lines.push("irc.pass: (set)".to_string());
+                        }
+                    }
+                    None => {
+                        lines.push("irc: (not configured)".to_string());
+                        lines.push("irc.active: false".to_string());
+                    }
+                }
+                Ok(lines.join("\n"))
+            }
             "irc-server" => {
                 let value = parts.collect::<Vec<_>>().join(" ");
                 if value.is_empty() {
@@ -1104,7 +1147,7 @@ impl RootActor {
                 Ok(format!("left {}", room.name()))
             }
             other => Err(anyhow!(
-                "unknown room command '{other}' (try: look, exits, say, emote, prop, owner, unlock, irc-server, irc-channel, irc-connect, irc-disconnect, leave)"
+                "unknown room command '{other}' (try: look, config, exits, say, emote, prop, owner, unlock, irc-server, irc-channel, irc-connect, irc-disconnect, leave)"
             )),
         }
     }
