@@ -99,6 +99,8 @@ It also persists its root (the rooms, their exits and props) as a single
 DAG-CBOR manifest: published periodically and on graceful shutdown, with the
 new CID pinned, the previous CID unpinned, and `root_cid` written back to
 `config.yaml`. On the next startup the root is restored from that CID.
+Legacy `#exit-…` exits from older manifests are upgraded to one-way
+`#passage-…` actors on restore so existing rooms stay traversable.
 Transient state (presence, active IRC sessions, channel occupants) is kept in
 memory only.
 

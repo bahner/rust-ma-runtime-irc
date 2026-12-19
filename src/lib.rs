@@ -13,7 +13,7 @@ pub mod status;
 #[cfg(test)]
 mod tests {
     use crate::acl::{is_allowed, load_transport_acl_from_yaml};
-    use crate::channel::{ChannelEntryPolicy, RoomActor};
+    use crate::channel::{ChannelEntryPolicy, RoomActor, RoomExit, RoomManifest};
     use crate::config::RuntimeConfig;
     use crate::protocol::*;
     use crate::root::{RootActor, RootManifest, CONCOURSE_ROOM};
@@ -745,6 +745,66 @@ acl_file: transport.acl.yaml
             restored.start_room_url().as_deref(),
             Some("did:ma:runtime#concourse")
         );
+    }
+
+    #[test]
+    fn restored_legacy_exits_become_traversable_passages() {
+        let owner = "did:ma:owner";
+        let manifest = RootManifest {
+            rooms: vec![
+                RoomManifest {
+                    fragment: CONCOURSE_ROOM.to_string(),
+                    label: CONCOURSE_ROOM.to_string(),
+                    props: [("name".to_string(), CONCOURSE_ROOM.to_string())]
+                        .into_iter()
+                        .collect(),
+                    exits: vec![RoomExit {
+                        name: "hackeriet".to_string(),
+                        target: "#room-garden".to_string(),
+                        fragment: "#exit-legacy".to_string(),
+                    }],
+                    irc: None,
+                },
+                RoomManifest {
+                    fragment: "#room-garden".to_string(),
+                    label: "hackeriet".to_string(),
+                    props: [
+                        ("name".to_string(), "hackeriet".to_string()),
+                        ("owner".to_string(), owner.to_string()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    exits: Vec::new(),
+                    irc: None,
+                },
+            ],
+            passages: Vec::new(),
+            root_props: std::collections::HashMap::new(),
+        };
+        let mut root = RootActor::from_manifest(manifest, [owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+
+        let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
+        let exit = concourse
+            .exits
+            .iter()
+            .find(|exit| exit.name == "hackeriet")
+            .expect("hackeriet exit");
+        assert!(exit.fragment.starts_with("#passage-"), "{}", exit.fragment);
+        let passage = root.find_passage(&exit.fragment).expect("migrated passage");
+        assert_eq!(
+            passage.endpoints,
+            vec![
+                "did:ma:runtime#concourse".to_string(),
+                "did:ma:runtime#room-garden".to_string()
+            ]
+        );
+        assert!(root.find_passage("#exit-legacy").is_none());
+
+        // Binding the runtime DID again must not duplicate passages.
+        let passage_count = root.passages().count();
+        root.set_runtime_did("did:ma:runtime");
+        assert_eq!(root.passages().count(), passage_count);
     }
 
     #[test]

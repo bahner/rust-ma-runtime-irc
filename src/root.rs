@@ -192,9 +192,71 @@ impl RootActor {
         }
     }
 
-    /// Bind the runtime's own DID (used to build full actor URLs).
+    /// Bind the runtime's own DID (used to build full actor URLs) and upgrade
+    /// legacy exits from restored manifests to passages.
     pub fn set_runtime_did(&mut self, runtime_did: &str) {
         self.runtime_did = runtime_did.to_string();
+        self.migrate_legacy_exits();
+    }
+
+    /// Upgrade exits from manifests written before passages existed.
+    ///
+    /// A legacy exit was only an `#exit-…` fragment pointing at a room target.
+    /// Traversal now travels through a passage actor, so each such exit becomes
+    /// a one-way passage between its room and its resolved destination, and
+    /// the exit is re-addressed to that passage.
+    fn migrate_legacy_exits(&mut self) {
+        if self.runtime_did.is_empty() {
+            return;
+        }
+        let runtime_did = self.runtime_did.clone();
+        let mut legacy = Vec::new();
+        for (room_fragment, room) in &self.entities {
+            let source_url = format!("{runtime_did}{room_fragment}");
+            for exit in &room.exits {
+                if self.passages.contains_key(&exit.fragment) {
+                    continue;
+                }
+                let Some(destination_url) = self.room_url(&runtime_did, &exit.target) else {
+                    continue;
+                };
+                let existing_passage_fragment = exit
+                    .fragment
+                    .starts_with("#passage-")
+                    .then(|| exit.fragment.clone());
+                legacy.push((
+                    room_fragment.clone(),
+                    exit.name.clone(),
+                    existing_passage_fragment,
+                    source_url.clone(),
+                    destination_url,
+                    room.owner().map(str::to_string),
+                ));
+            }
+        }
+        for (room_fragment, exit_name, existing_fragment, source_url, destination_url, owner) in
+            legacy
+        {
+            let fragment = existing_fragment.unwrap_or_else(|| self.generate_passage_fragment());
+            self.passages.insert(
+                fragment.clone(),
+                PassageActor::new(fragment.clone(), owner, vec![source_url, destination_url]),
+            );
+            if let Some(room) = self.entities.get_mut(&room_fragment) {
+                if let Some(exit) = room.exits.iter_mut().find(|exit| exit.name == exit_name) {
+                    exit.fragment = fragment;
+                }
+            }
+        }
+    }
+
+    fn generate_passage_fragment(&self) -> String {
+        loop {
+            let fragment = format!("#passage-{}", nanoid!(10));
+            if !self.passages.contains_key(fragment.as_str()) {
+                return fragment;
+            }
+        }
     }
 
     pub fn runtime_did(&self) -> &str {
@@ -540,12 +602,7 @@ impl RootActor {
             }
         };
 
-        let passage_fragment = loop {
-            let fragment = format!("#passage-{}", nanoid!(10));
-            if !self.passages.contains_key(fragment.as_str()) {
-                break fragment;
-            }
-        };
+        let passage_fragment = self.generate_passage_fragment();
         let endpoints = vec![source_url.clone(), destination_url.clone()];
         self.passages.insert(
             passage_fragment.clone(),
