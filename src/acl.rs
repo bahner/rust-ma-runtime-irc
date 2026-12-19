@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use ma_core::{check_cap, AclMap};
+use noyalib::compat::serde_yaml;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]

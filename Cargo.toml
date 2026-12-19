@@ -11,11 +11,11 @@ ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 ma-core = { version = "^0.17", default-features = false, features = ["acl", "config", "kubo", "iroh"] }
 nanoid = "0.5"
+noyalib = { version = "0.0", features = ["compat-serde-yaml"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "query"] }
 rustls = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "signal"] }
 tokio-rustls = "0.26"
 tracing = "0.1"

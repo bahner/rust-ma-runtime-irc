@@ -3,6 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use ma_core::config::{Config, MaArgs, SecretBundle};
+use ma_core::KuboDidResolver;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
@@ -84,7 +85,8 @@ async fn main() -> Result<()> {
         .document
         .id;
 
-    let resolver = Arc::new(config.ipfs_gateway_resolver());
+    let resolver: Arc<dyn ma_core::DidDocumentResolver> =
+        Arc::new(KuboDidResolver::new(config.kubo_rpc_url.clone()));
     let rpc_runtime = init_rpc_runtime(&runtime_did, &bundle, resolver)
         .await
         .with_context(|| "initialising rpc transport runtime")?;

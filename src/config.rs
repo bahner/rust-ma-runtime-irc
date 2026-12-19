@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use ma_core::config::Config;
-use serde::Deserialize;
+use noyalib::compat::serde_yaml;
+use serde::de::DeserializeOwned;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -47,11 +48,11 @@ impl RuntimeConfig {
 
 fn extra<T>(config: &Config, key: &str) -> Result<Option<T>>
 where
-    T: for<'de> Deserialize<'de>,
+    T: DeserializeOwned + 'static,
 {
     config
         .extra
-        .get(serde_yaml::Value::String(key.to_string()))
+        .get(key)
         .cloned()
         .map(serde_yaml::from_value)
         .transpose()

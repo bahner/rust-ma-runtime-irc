@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ma_core::config::Config;
+use noyalib::compat::serde_yaml;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -77,10 +78,9 @@ fn persist_root_cid(config: &mut Config, root_cid: &str) -> Result<()> {
     if root_cid_setting(config).as_deref() == Some(root_cid) {
         return Ok(());
     }
-    config.extra.insert(
-        serde_yaml::Value::String("root_cid".to_string()),
-        serde_yaml::Value::String(root_cid.to_string()),
-    );
+    config
+        .extra
+        .insert("root_cid", serde_yaml::Value::String(root_cid.to_string()));
     config.save()?;
     Ok(())
 }

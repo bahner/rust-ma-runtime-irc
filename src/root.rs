@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, Result};
 use nanoid::nanoid;
+use noyalib::compat::serde_yaml;
 use serde::{Deserialize, Serialize};
 
 use crate::channel::{
