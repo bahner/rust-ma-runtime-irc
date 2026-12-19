@@ -138,6 +138,13 @@ pub struct IrcBinding {
     pub net: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pass: Option<String>,
+    /// Whether the room's channel is activated automatically after a restart.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_connect: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl IrcBinding {
@@ -847,13 +854,17 @@ impl RoomActor {
     }
 
     pub fn from_manifest(manifest: RoomManifest) -> Self {
+        let irc_active = manifest
+            .irc
+            .as_ref()
+            .is_some_and(|binding| binding.auto_connect && binding.validate_for_join().is_ok());
         Self {
             fragment: manifest.fragment,
             label: manifest.label,
             props: manifest.props,
             exits: manifest.exits,
             irc: manifest.irc,
-            irc_active: false,
+            irc_active,
             irc_mirrors: HashMap::new(),
             irc_occupants: HashMap::new(),
             policy: ChannelEntryPolicy::open(),
@@ -1076,10 +1087,13 @@ impl RoomActor {
         self.require_present(did)
     }
 
-    /// Drop all channel state; the room keeps its binding configuration and
-    /// can be re-joined later.
+    /// Drop all channel state and turn off auto-connect; the room keeps its
+    /// binding configuration and can be re-joined later.
     pub fn deactivate_irc(&mut self) {
         self.irc_active = false;
+        if let Some(binding) = self.irc.as_mut() {
+            binding.auto_connect = false;
+        }
         self.irc_mirrors.clear();
         self.irc_occupants.clear();
     }
@@ -1397,6 +1411,7 @@ mod tests {
             channel: "#ma-test".to_string(),
             net: None,
             pass: None,
+            auto_connect: false,
         };
         let (events, mut event_rx) = mpsc::channel::<IrcEvent>(16);
         let client = IrcClient::connect(&binding, "ma-test", events)

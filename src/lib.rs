@@ -155,6 +155,35 @@ acl_file: transport.acl.yaml
     }
 
     #[test]
+    fn auto_connect_room_restores_as_active_and_disconnect_clears_it() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.concourse_command(owner, "dig north to lounge")
+            .expect("dig lounge");
+        root.room_command(owner, "lounge", ":irc-server irc://127.0.0.1:6667")
+            .expect("set server");
+        root.room_command(owner, "lounge", ":irc-channel #chan")
+            .expect("set channel");
+        root.room_command(owner, "lounge", ":irc-connect")
+            .expect("connect");
+
+        let manifest = root.to_manifest();
+        let mut restored = RootActor::from_manifest(manifest, [owner.to_string()]);
+        let lounge = restored.entity_mut("lounge").expect("restored lounge");
+        assert!(lounge.irc_active);
+        assert!(lounge.irc.as_ref().expect("restored binding").auto_connect);
+
+        root.room_command(owner, "lounge", ":irc-disconnect")
+            .expect("disconnect");
+        let manifest = root.to_manifest();
+        let mut restored = RootActor::from_manifest(manifest, [owner.to_string()]);
+        let lounge = restored.entity_mut("lounge").expect("restored lounge");
+        assert!(!lounge.irc_active);
+        assert!(!lounge.irc.as_ref().expect("restored binding").auto_connect);
+    }
+
+    #[test]
     fn dig_passage_rejects_malformed_targets() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);

@@ -101,7 +101,8 @@ new CID pinned, the previous CID unpinned, and `root_cid` written back to
 `config.yaml`. On the next startup the root is restored from that CID.
 Legacy `#exit-…` exits from older manifests are upgraded to one-way
 `#passage-…` actors on restore so existing rooms stay traversable.
-Transient state (presence, active IRC sessions, channel occupants) is kept in
+The room's IRC binding (server, channel, `auto_connect`) is persisted too;
+transient state (presence, active IRC sessions, channel occupants) is kept in
 memory only.
 
 Relevant config keys:
@@ -175,11 +176,15 @@ room, not a single relay persona:
   the server certificate against the Mozilla root store, so a self-signed
   `ircs://` server will be rejected.
 - `:irc-connect` is the runtime-owner-controlled on/off switch: it activates
-  the binding and joins every occupant already in the room. Entry into a
-  connected room is itself the join: if the IRC server will not accept the
-  occupant's nick, the entry is denied and the occupant is told so with a room
-  `:say`.
-- `:irc-disconnect` turns the switch off and disconnects every session.
+  the binding, persists `auto_connect: true` on the room's IRC binding, and
+  joins every occupant already in the room. Entry into a connected room is
+  itself the join: if the IRC server will not accept the occupant's nick, the
+  entry is denied and the occupant is told so with a room `:say`.
+- `:irc-disconnect` turns the switch off, persists `auto_connect: false`, and
+  disconnects every session.
+- On startup, a room whose persisted binding has `auto_connect: true` is
+  activated again, so the first occupant to enter joins the channel
+  automatically.
 
 While connected, `:say`/`:emote` go to the IRC channel under the caller's own
 nick, and channel speech from both ma actors and IRC users is broadcast back

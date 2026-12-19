@@ -1086,6 +1086,9 @@ impl RootActor {
                     .ok_or_else(|| anyhow!("set the IRC server and channel before :irc-connect"))?
                     .clone();
                 binding.validate_for_join()?;
+                if let Some(irc) = room.irc.as_mut() {
+                    irc.auto_connect = true;
+                }
                 room.irc_active = true;
                 Ok(format!(
                     "connected {} on {}",
