@@ -672,6 +672,35 @@ acl_file: transport.acl.yaml
     }
 
     #[test]
+    fn dig_with_passage_did_rebinds_local_exit_in_place() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.dig_passage(owner, CONCOURSE_ROOM, &["north", "to", "lounge"])
+            .expect("dig passage");
+        let passage_fragment = root
+            .room_snapshot(CONCOURSE_ROOM)
+            .expect("concourse")
+            .exits
+            .into_iter()
+            .find(|exit| exit.name == "north")
+            .expect("north exit")
+            .fragment;
+        let passage_url = format!("did:ma:runtime{passage_fragment}");
+
+        let outcome = root
+            .dig_passage(owner, CONCOURSE_ROOM, &[&passage_url, "Irc", "Concourse"])
+            .expect("rebind passage");
+        assert!(outcome.rebind);
+        assert_eq!(outcome.direction, "Irc Concourse");
+
+        let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
+        assert_eq!(concourse.exits.len(), 1, "rename must not add an exit");
+        assert_eq!(concourse.exits[0].name, "Irc Concourse");
+        assert_eq!(concourse.exits[0].fragment, passage_fragment);
+    }
+
+    #[test]
     fn room_direct_entry_is_idempotent_and_leave_removes_child() {
         let mut room = RoomActor::new("#room-x", "room-x", ChannelEntryPolicy::open());
         let (first, is_new) = room

@@ -144,6 +144,9 @@ pub struct DigPassageOutcome {
     pub source_fragment: String,
     pub destination_url: String,
     pub message: String,
+    /// True when an existing passage was rebound under a local name rather
+    /// than a new passage being dug.
+    pub rebind: bool,
 }
 
 /// The serialisable root manifest: a single DAG-CBOR node holding every room's
@@ -501,11 +504,17 @@ impl RootActor {
             return Err(anyhow!("dig requires a direction or passage DID-URL"));
         };
 
-        // `dig <passage-did-url> <name>` rebinds an existing local exit.
+        // `dig <passage-did-url> <name...>` rebinds an existing local exit.
+        // Every remaining word is part of the cosmetic local name.
         if first.starts_with("did:") {
-            let Some(name) = tokens.get(1).copied().filter(|value| !value.is_empty()) else {
+            let name = tokens.get(1..).unwrap_or_default().join(" ");
+            let name = name.trim();
+            if name.is_empty() {
                 return Err(anyhow!("usage: dig <passage-did-url> <name>"));
-            };
+            }
+            if name.starts_with("did:") {
+                return Err(anyhow!("the local exit name must not be a DID or DID-URL"));
+            }
             let passage_fragment = first
                 .split_once('#')
                 .map(|(_, fragment)| format!("#{fragment}"))
@@ -538,6 +547,7 @@ impl RootActor {
                 source_fragment,
                 destination_url: target,
                 message: format!("bound exit {name} to passage {first}"),
+                rebind: true,
             });
         }
 
@@ -665,6 +675,7 @@ impl RootActor {
             source_fragment,
             destination_url: destination_url.clone(),
             message: format!("dug passage {passage_fragment} {direction} -> {destination_url}"),
+            rebind: false,
         })
     }
 

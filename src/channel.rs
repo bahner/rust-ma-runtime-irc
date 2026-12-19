@@ -940,9 +940,12 @@ impl RoomActor {
     }
 
     /// Register an exit pointing at a passage actor. Replaces any existing
-    /// exit with the same local name and makes the exit addressable as the
-    /// passage DID-URL on the wire.
+    /// exit with the same local name, drops any other local name for the same
+    /// passage so a passage is listed at most once, and makes the exit
+    /// addressable as the passage DID-URL on the wire.
     pub fn set_exit(&mut self, name: &str, target: &str, passage_fragment: &str) {
+        self.exits
+            .retain(|entry| entry.name == name || entry.fragment != passage_fragment);
         if let Some(exit) = self.exits.iter_mut().find(|entry| entry.name == name) {
             exit.target = target.to_string();
             exit.fragment = passage_fragment.to_string();

@@ -625,35 +625,40 @@ async fn handle_rpc_message(
                     .dig_passage(&message.from, &room_fragment, &tokens);
                 match result {
                     Ok(outcome) => {
-                        let source_ctx = {
-                            let guard = root.lock().await;
-                            guard
+                        // Rebinding an existing passage is a local rename, not a
+                        // dig: it must not trigger the room's `:dig` broadcast
+                        // (which makes clients narrate and walk the exit).
+                        if !outcome.rebind {
+                            let source_ctx = {
+                                let guard = root.lock().await;
+                                guard
+                                    .room_snapshot(&outcome.source_fragment)
+                                    .and_then(|snapshot| {
+                                        let actor = format!(
+                                            "{}{}",
+                                            runtime.runtime_did, outcome.source_fragment
+                                        );
+                                        snapshot
+                                            .presence
+                                            .iter()
+                                            .find(|presence| presence.did == message.from)
+                                            .map(|presence| {
+                                                child_ctx_for_presence(&actor, presence, None)
+                                            })
+                                    })
+                                    .unwrap_or_else(|| ctext(&message.from))
+                            };
+                            let event = event_term(":dig", source_ctx, Some(&outcome.direction));
+                            let presence = root
+                                .lock()
+                                .await
                                 .room_snapshot(&outcome.source_fragment)
-                                .and_then(|snapshot| {
-                                    let actor = format!(
-                                        "{}{}",
-                                        runtime.runtime_did, outcome.source_fragment
-                                    );
-                                    snapshot
-                                        .presence
-                                        .iter()
-                                        .find(|presence| presence.did == message.from)
-                                        .map(|presence| {
-                                            child_ctx_for_presence(&actor, presence, None)
-                                        })
-                                })
-                                .unwrap_or_else(|| ctext(&message.from))
-                        };
-                        let event = event_term(":dig", source_ctx, Some(&outcome.direction));
-                        let presence = root
-                            .lock()
-                            .await
-                            .room_snapshot(&outcome.source_fragment)
-                            .map(|snapshot| snapshot.presence)
-                            .unwrap_or_default();
-                        let from_actor =
-                            format!("{}{}", runtime.runtime_did, outcome.source_fragment);
-                        broadcast_terms(runtime, &from_actor, &presence, &[event]).await;
+                                .map(|snapshot| snapshot.presence)
+                                .unwrap_or_default();
+                            let from_actor =
+                                format!("{}{}", runtime.runtime_did, outcome.source_fragment);
+                            broadcast_terms(runtime, &from_actor, &presence, &[event]).await;
+                        }
                         let payload = ok_tuple(ctext(&outcome.message))?;
                         send_reply(runtime, &message.to, &message.from, &message.id, &payload)
                             .await?;
