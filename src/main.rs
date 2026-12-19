@@ -141,7 +141,7 @@ async fn main() -> Result<()> {
     info!(slug = %cfg.slug, did = %runtime_did, status_bind = %cfg.status_bind, owners = cfg.owners.len(), "runtime boot summary");
     let entity_count = state.root.lock().await.entities().count();
     info!(entities = entity_count, "initial entity count");
-    info!("hint: connect with ma-zion and enter #concourse");
+    info!("hint: connect with ma-operator and enter #concourse");
     info!("hint: 'dig room' enters or creates it; then :irc-server and :irc-channel, then :irc-connect — every occupant joins the channel as themselves");
 
     if cli.no_status_server {

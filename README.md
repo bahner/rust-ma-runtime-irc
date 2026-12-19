@@ -54,7 +54,7 @@ This is a bootstrap codebase, not yet a full IRC transport implementation.
 ## Runtime-first workflow
 
 The runtime starts first. Afterwards, room/entity operations are expected from
-inside the space via `#concourse` commands in ma-zion, not via CLI flags.
+inside the space via `#concourse` commands in ma-operator, not via CLI flags.
 
 ## Configuration
 
@@ -133,7 +133,7 @@ Generate config headlessly (ma-runtime style):
 cargo run -- --gen-headless-config
 ```
 
-After startup, connect from ma-zion and enter `#concourse`.
+After startup, connect from ma-operator and enter `#concourse`.
 Use in-world commands there, for example:
 
 - `dig bahner description:my_room`
@@ -174,7 +174,7 @@ of ma entities — it is room state, kept current by channel JOIN/PART/QUIT/NICK
 events and reconciled periodically with `NAMES`.
 
 The repository's `irc.zscheme` provides matching local Scheme words. After
-loading it into Zion's session environment, Scheme code can use:
+loading it into Operator's session environment, Scheme code can use:
 
 ```scheme
 (irc-config "irc://127.0.0.1:6667" "#bar")
@@ -187,7 +187,7 @@ loading it into Zion's session environment, Scheme code can use:
 channel while connected and broadcasts normally otherwise.
 
 The library targets `.my.ctx.room`; it does not send IRC configuration to
-`#concourse` and it is not loaded automatically by Zion.
+`#concourse` and it is not loaded automatically by Operator.
 
 ### Room props and ownership
 

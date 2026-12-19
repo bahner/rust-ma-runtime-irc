@@ -1,5 +1,5 @@
 ;; Local IRC vocabulary for a focused ma room.
-;; Load this source into Zion's session zscheme environment.
+;; Load this source into Operator's session zscheme environment.
 
 (define (irc-room)
   (#.my.ctx.room))
