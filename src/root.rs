@@ -392,6 +392,40 @@ impl RootActor {
         self.owners.iter().map(String::as_str)
     }
 
+    /// Claim a room. An unowned room is claimed by the caller, the current
+    /// owner keeps it, and a valid recovery secret transfers it. Runtime
+    /// owners from the configuration may always reclaim stale ownership.
+    pub fn claim_room(&mut self, caller: &str, room: &str, secret: &str) -> Result<()> {
+        let fragment = self.resolve_entity_fragment(room)?;
+        let caller_is_owner = self.is_owner(caller);
+        let room = self
+            .entities
+            .get_mut(&fragment)
+            .ok_or_else(|| anyhow!("entity not found"))?;
+        match room.owner().map(str::to_string) {
+            None => {
+                room.set_owner(Some(caller));
+                Ok(())
+            }
+            Some(owner) if owner == caller => Ok(()),
+            Some(_) if caller_is_owner => {
+                room.set_prop("recovery-secret", "");
+                room.set_owner(Some(caller));
+                Ok(())
+            }
+            Some(_) => {
+                let recovery = room.get_prop("recovery-secret").unwrap_or("").to_string();
+                if !secret.is_empty() && secret == recovery {
+                    room.set_prop("recovery-secret", "");
+                    room.set_owner(Some(caller));
+                    Ok(())
+                } else {
+                    Err(anyhow!("room is already owned"))
+                }
+            }
+        }
+    }
+
     /// Create a room owned by `owner` and register its label. Returns the new
     /// room's fragment. The caller is responsible for linking it to a parent.
     fn create_room(&mut self, owner: &str, spec: &RoomSpec) -> Result<String> {

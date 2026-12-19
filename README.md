@@ -224,6 +224,9 @@ inside the room with:
 - `:prop <key>` — read a prop's value.
 - `:prop <key> <value>` — set a prop (the room owner or a runtime owner).
 - `:owner <did>` — set the room's own owner (runtime owners only).
+- `:claim [secret]` — claim an unowned room, or present its recovery secret.
+  Runtime owners listed under `owners` may also reclaim a room whose recorded
+  owner is stale; `:owner <did>` assigns it to someone else.
 - `:prop locked <secret>` — lock the room (owner only). While locked, entry is
   denied; `:unlock <secret>` unlocks it again, and an owner may unlock without
   presenting the secret.

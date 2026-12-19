@@ -794,28 +794,10 @@ async fn handle_rpc_message(
             if verb == ":claim" {
                 let payload = {
                     let mut guard = root.lock().await;
-                    let caller = message.from.as_str();
                     let secret = raw_text(&raw_args, 0).unwrap_or_default();
-                    match guard.entity_mut(&room_fragment) {
-                        Some(room) => match room.owner().map(str::to_string) {
-                            None => {
-                                room.set_owner(Some(caller));
-                                encode_cbor(&ctext(":ok"))
-                            }
-                            Some(owner) if owner == caller => encode_cbor(&ctext(":ok")),
-                            Some(_) => {
-                                let recovery =
-                                    room.get_prop("recovery-secret").unwrap_or("").to_string();
-                                if !secret.is_empty() && secret == recovery {
-                                    room.set_prop("recovery-secret", "");
-                                    room.set_owner(Some(caller));
-                                    encode_cbor(&ctext(":ok"))
-                                } else {
-                                    error_tuple("room is already owned")
-                                }
-                            }
-                        },
-                        None => error_tuple("entity not found"),
+                    match guard.claim_room(&message.from, &room_fragment, secret) {
+                        Ok(()) => encode_cbor(&ctext(":ok")),
+                        Err(error) => error_tuple(error.to_string()),
                     }
                 }?;
                 send_reply(runtime, &message.to, &message.from, &message.id, &payload).await?;

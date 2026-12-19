@@ -748,6 +748,36 @@ acl_file: transport.acl.yaml
     }
 
     #[test]
+    fn runtime_owner_reclaims_a_room_from_a_stale_owner() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.concourse_command(owner, "dig north to alpha")
+            .expect("dig alpha");
+        root.room_command(owner, "alpha", ":owner did:ma:ghost")
+            .expect("assign stale owner");
+
+        assert!(root.claim_room("did:ma:visitor", "alpha", "").is_err());
+        assert!(root.claim_room(owner, "alpha", "").is_ok());
+        assert_eq!(
+            root.room_snapshot("alpha").expect("alpha").owner.as_deref(),
+            Some(owner)
+        );
+
+        // A recovery secret still transfers ownership to a non-owner.
+        root.room_command(owner, "alpha", ":owner did:ma:ghost")
+            .expect("reassign stale owner");
+        root.entity_mut("alpha")
+            .expect("alpha")
+            .set_prop("recovery-secret", "s3cret");
+        assert!(root.claim_room("did:ma:other", "alpha", "wrong").is_err());
+        assert!(root.claim_room("did:ma:visitor", "alpha", "s3cret").is_ok());
+        assert_eq!(
+            root.room_snapshot("alpha").expect("alpha").owner.as_deref(),
+            Some("did:ma:visitor")
+        );
+    }
+
+    #[test]
     fn restored_legacy_exits_become_traversable_passages() {
         let owner = "did:ma:owner";
         let manifest = RootManifest {
