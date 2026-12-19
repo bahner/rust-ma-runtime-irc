@@ -190,8 +190,15 @@ untrusted *fake* actors (`did:ma:<rt>#irc-<nick>`). That fake list is not a set
 of ma entities — it is room state, kept current by channel JOIN/PART/QUIT/NICK
 events and reconciled periodically with `NAMES`.
 
-The repository's `irc.zscheme` provides matching local Scheme words. After
-loading it into Operator's session environment, Scheme code can use:
+The repository's `irc.zscheme` provides matching local Scheme words. Publish it
+and print the Operator fetch command with:
+
+```sh
+make z-cid
+# .z.irc!fetch /ipfs/<cid>
+```
+
+After loading it into Operator's session environment, Scheme code can use:
 
 ```scheme
 (irc-config "irc://127.0.0.1:6667" "#bar")
