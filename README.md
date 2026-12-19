@@ -21,7 +21,7 @@ curl -s http://127.0.0.1:5667/status.json
 ```sh
 curl -s -X POST http://127.0.0.1:5667/concourse/cmd \
   -H 'content-type: application/json' \
-  -d '{"from":"did:ma:owner","command":"dig hub description:main_hub"}'
+  -d '{"from":"did:ma:owner","command":"dig north to hub"}'
 ```
 
 4. Fetch full room graph in one call:
@@ -125,7 +125,7 @@ Concourse room helpers are exposed for runtime-internal command dispatch:
 curl -s http://127.0.0.1:5667/concourse/help
 curl -s -X POST http://127.0.0.1:5667/concourse/cmd \
   -H 'content-type: application/json' \
-  -d '{"from":"did:ma:owner","command":"dig bahner description:my_room"}'
+  -d '{"from":"did:ma:owner","command":"dig north to my_room"}'
 curl -s -X POST http://127.0.0.1:5667/concourse/cmd \
   -H 'content-type: application/json' \
   -d '{"from":"did:ma:owner","command":"exits"}'
@@ -151,18 +151,19 @@ cargo run -- --gen-headless-config
 ```
 
 After startup, connect from ma-operator and enter `#concourse`.
-Use in-world commands there, for example:
+Use lambda-ma room commands there, for example:
 
-- `dig bahner description:my_room`
-- `dig portal to did:ma:other#room-x`
-- `exit-add bahner north did:ma:runtime#otherroom`
-- `ctx bahner`
-- `exits`
+- `:dig north to my_room`
+- `:dig portal to did:ma:other#room-x`
+- `:fill north`
+- `:exits?`
+- `:look`
 
-`dig` enters an existing room with that label, or creates and enters it when it
-does not exist. `dig <name> to <did:ma:...#fragment>` instead links the current
-room (or `#concourse`) to an existing room in another runtime: it creates an
-exit pointing at the full DID-URL and returns that room as the target to enter.
+`dig <direction> [to <room-or-did-url>] [back <direction>]` creates a passage
+(and a new private destination room when `to` names one that does not exist).
+The room's `exits` map points the local direction name at the passage DID-URL;
+`:fill <direction>` removes the local exit and ends the passage. `:exit <name>
+<passage-did-url>` registers an existing passage.
 A room can be bound to one IRC channel; the channel is then the
 room, not a single relay persona:
 
@@ -233,10 +234,10 @@ dug from `#concourse` by a runtime owner.
 Notes:
 
 - Dug rooms are born with kind-prefixed fragments per the lambda-ma
-  reference (`did:ma:<rt>#room-…`; exits `#exit-…`), and every ctx address
-  on the wire is a full DID-URL. Rooms are labelled by the plain name given
-  to `dig` — no IRC-channel `#` prefix.
-- Users discover and navigate via labels/exits from `#concourse`.
+  reference (`did:ma:<rt>#room-…`), passages as `did:ma:<rt>#passage-…`, and
+  every ctx address on the wire is a full DID-URL. Rooms are labelled by the
+  plain name given to `dig` — no IRC-channel `#` prefix.
+- Users discover and navigate via exits from `#concourse`.
 
 Check transport ACL decision:
 

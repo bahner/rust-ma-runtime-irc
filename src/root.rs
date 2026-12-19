@@ -17,21 +17,6 @@ pub enum EnterResult {
     ConcourseGuide(String),
 }
 
-/// The result of a `dig` command: either a room created or entered in this
-/// runtime, or a link to an existing room in another runtime.
-#[derive(Debug, Clone)]
-pub enum DigOutcome {
-    Local {
-        fragment: String,
-        name: String,
-        description: String,
-    },
-    Foreign {
-        target: String,
-        label: String,
-    },
-}
-
 /// Minimal `:traverse` answer — the exit only says where it leads.
 #[derive(Debug, Clone)]
 pub struct TraverseReply {
@@ -345,23 +330,6 @@ impl RootActor {
         self.owners.iter().map(String::as_str)
     }
 
-    pub fn dig_entity(&mut self, caller: &str, spec: RoomSpec) -> Result<()> {
-        if !self.is_owner(caller) {
-            return Err(anyhow!("only owners may dig entities"));
-        }
-        let label = spec.label.clone();
-        let fragment = self.create_room(caller, &spec)?;
-        // Link concourse → new room as an addressable exit child, so
-        // `go <label>` works from the lobby. The target is stored as the
-        // room fragment and resolved to the room's full DID-URL on the wire.
-        if let Some(concourse) = self.entities.get_mut(CONCOURSE_ROOM) {
-            if !concourse.exits.iter().any(|exit| exit.name == label) {
-                concourse.add_exit(&label, &fragment)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Create a room owned by `owner` and register its label. Returns the new
     /// room's fragment. The caller is responsible for linking it to a parent.
     fn create_room(&mut self, owner: &str, spec: &RoomSpec) -> Result<String> {
@@ -385,88 +353,6 @@ impl RootActor {
             ),
         );
         Ok(fragment)
-    }
-
-    /// Dig a new room from inside `source` and enter it. Only the source
-    /// room's owner may dig from it; the new room is owned by that caller.
-    pub fn dig_from_room(
-        &mut self,
-        caller: &str,
-        source: &str,
-        spec: RoomSpec,
-    ) -> Result<DigOutcome> {
-        let source_fragment = self.resolve_entity_fragment(source)?;
-        {
-            let room = self
-                .entities
-                .get(&source_fragment)
-                .ok_or_else(|| anyhow!("entity not found"))?;
-            if room.owner() != Some(caller) {
-                return Err(anyhow!("only the room owner may dig from this room"));
-            }
-        }
-
-        if let Some(target) = spec.target.clone() {
-            self.link_external(&source_fragment, &spec.label, &target)?;
-            return Ok(DigOutcome::Foreign {
-                target,
-                label: spec.label,
-            });
-        }
-
-        let label = spec.label.clone();
-        let fragment = self.create_room(caller, &spec)?;
-        // Link source → new room as an addressable exit child.
-        if let Some(source_room) = self.entities.get_mut(&source_fragment) {
-            if !source_room.exits.iter().any(|exit| exit.name == label) {
-                source_room.add_exit(&label, &fragment)?;
-            }
-        }
-
-        self.enter_entity(caller, &fragment, "{}")?;
-        let room = self
-            .entity_mut(&fragment)
-            .ok_or_else(|| anyhow!("room missing after dig"))?;
-        Ok(DigOutcome::Local {
-            fragment: room.fragment.clone(),
-            name: room.name().to_string(),
-            description: room.description().to_string(),
-        })
-    }
-
-    pub fn dig_or_enter(&mut self, caller: &str, spec: RoomSpec) -> Result<DigOutcome> {
-        let label = spec.label.clone();
-        if let Some(target) = spec.target.clone() {
-            if !self.is_owner(caller) {
-                return Err(anyhow!("only owners may dig entities"));
-            }
-            self.link_external(CONCOURSE_ROOM, &label, &target)?;
-            return Ok(DigOutcome::Foreign { target, label });
-        }
-
-        if self.resolve_entity_fragment(&label).is_err() {
-            self.dig_entity(caller, spec)?;
-        }
-        self.enter_entity(caller, &label, "{}")?;
-        let room = self
-            .entity_mut(&label)
-            .ok_or_else(|| anyhow!("room missing after dig"))?;
-        Ok(DigOutcome::Local {
-            fragment: room.fragment.clone(),
-            name: room.name().to_string(),
-            description: room.description().to_string(),
-        })
-    }
-
-    /// Link `source` to an existing room in another runtime. Creates an exit
-    /// pointing at the full DID-URL but does not commit local presence; the
-    /// caller is redirected to the foreign room instead.
-    fn link_external(&mut self, source_fragment: &str, label: &str, target: &str) -> Result<()> {
-        let source_room = self
-            .entities
-            .get_mut(source_fragment)
-            .ok_or_else(|| anyhow!("entity not found"))?;
-        source_room.add_exit(label, target)
     }
 
     pub fn find_passage(&self, fragment: &str) -> Option<&PassageActor> {
@@ -627,7 +513,6 @@ impl RootActor {
                     let spec = RoomSpec {
                         label: label.clone(),
                         description: String::new(),
-                        target: None,
                     };
                     let fragment = self.create_room(caller, &spec)?;
                     if let Some(room) = self.entities.get_mut(&fragment) {
@@ -644,7 +529,6 @@ impl RootActor {
                 let spec = RoomSpec {
                     label,
                     description: String::new(),
-                    target: None,
                 };
                 let fragment = self.create_room(caller, &spec)?;
                 if let Some(room) = self.entities.get_mut(&fragment) {
@@ -849,7 +733,7 @@ impl RootActor {
         };
 
         format!(
-            "Welcome to #concourse\nUse dig <name> to enter an existing room or create and enter a new one.\nLink an existing room in another runtime: dig <name> to <did:ma:...#fragment>\nSet room description: describe <room> <text_with_underscores>\nAdd exit: exit-add <room> <name> <did:ma:...#fragment>\nRemove exit: exit-del <room> <name>\nDelete room: delete <name>\nShow room ctx: ctx <room>\nList rooms with: exits\nInside a room: :prop <key> [value], :owner <did>, :unlock [secret], dig <name>, and IRC config with :irc-server, :irc-channel, then :irc-connect (owners only).\nKnown rooms: {exits_text}"
+            "Welcome to #concourse\nUse dig <direction> [to <room-or-did-url>] [back <direction>] to build a passage.\nRemove a local exit with fill <direction>; register an existing passage with exit <name> <passage-did-url>.\nSet room description: describe <room> <text_with_underscores>\nDelete room: delete <name>\nShow room ctx: ctx <room>\nList room exits: exits\nInside a room: :prop <key> [value], :owner <did>, :unlock [secret], :dig, :fill, and IRC config with :irc-server, :irc-channel, then :irc-connect (owners only).\nKnown rooms: {exits_text}"
         )
     }
 
@@ -866,28 +750,48 @@ impl RootActor {
         match cmd.as_str() {
             "help" | "look" => Ok(self.concourse_instructions()),
             "exits" | "list" => {
-                let mut exits = self
-                    .entities
-                    .values()
-                    .filter(|entity| entity.fragment.as_str() != CONCOURSE_ROOM)
-                    .map(|entity| entity.label.clone())
-                    .collect::<Vec<_>>();
-                exits.sort_unstable();
-                if exits.is_empty() {
-                    Ok("(no rooms yet)".to_string())
+                let Some(room) = self.entities.get(CONCOURSE_ROOM) else {
+                    return Ok("(no exits)".to_string());
+                };
+                if room.exits.is_empty() {
+                    Ok("(no exits)".to_string())
                 } else {
-                    Ok(exits.join("\n"))
+                    Ok(room
+                        .exits
+                        .iter()
+                        .map(|exit| {
+                            let passage = if exit.fragment.starts_with("#passage-") {
+                                format!("{}#{}", self.runtime_did, exit.fragment.trim_start_matches('#'))
+                            } else {
+                                exit.fragment.clone()
+                            };
+                            format!("{} -> {passage}", exit.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"))
                 }
             }
             "dig" => {
                 let args = parts.collect::<Vec<_>>();
-                let spec = RoomSpec::from_tokens(&args)?;
-                match self.dig_or_enter(caller, spec)? {
-                    DigOutcome::Local { name, .. } => Ok(format!("entered {name}")),
-                    DigOutcome::Foreign { target, label } => {
-                        Ok(format!("linked {label} -> {target}"))
-                    }
-                }
+                let outcome = self.dig_passage(caller, CONCOURSE_ROOM, &args)?;
+                Ok(outcome.message)
+            }
+            "fill" => {
+                let Some(direction) = parts.next() else {
+                    return Err(anyhow!("usage: fill <direction>"));
+                };
+                self.fill_exit(caller, CONCOURSE_ROOM, direction)?;
+                Ok(format!("filled {direction}"))
+            }
+            "exit" => {
+                let Some(name) = parts.next() else {
+                    return Err(anyhow!("usage: exit <name> <passage-did-url>"));
+                };
+                let Some(passage_url) = parts.next() else {
+                    return Err(anyhow!("usage: exit <name> <passage-did-url>"));
+                };
+                self.register_exit(caller, CONCOURSE_ROOM, name, passage_url)?;
+                Ok(format!("registered exit {name} -> {passage_url}"))
             }
             "describe" => {
                 let Some(room) = parts.next() else {
@@ -903,35 +807,7 @@ impl RootActor {
                 room_actor.set_description(description.replace('_', " "));
                 Ok(format!("updated description for {room}"))
             }
-            "exit-add" => {
-                let Some(room) = parts.next() else {
-                    return Err(anyhow!("usage: exit-add <room> <name> <target>"));
-                };
-                let Some(exit_name) = parts.next() else {
-                    return Err(anyhow!("usage: exit-add <room> <name> <target>"));
-                };
-                let Some(target) = parts.next() else {
-                    return Err(anyhow!("usage: exit-add <room> <name> <target>"));
-                };
-                let room_actor = self
-                    .entity_mut(room)
-                    .ok_or_else(|| anyhow!("entity not found"))?;
-                room_actor.add_exit(exit_name, target)?;
-                Ok(format!("added exit {exit_name} -> {target}"))
-            }
-            "exit-del" => {
-                let Some(room) = parts.next() else {
-                    return Err(anyhow!("usage: exit-del <room> <name>"));
-                };
-                let Some(exit_name) = parts.next() else {
-                    return Err(anyhow!("usage: exit-del <room> <name>"));
-                };
-                let room_actor = self
-                    .entity_mut(room)
-                    .ok_or_else(|| anyhow!("entity not found"))?;
-                room_actor.remove_exit(exit_name)?;
-                Ok(format!("removed exit {exit_name}"))
-            }
+
             "delete" | "del" => {
                 let Some(entity) = parts.next() else {
                     return Err(anyhow!("usage: delete <entity>"));
@@ -961,7 +837,7 @@ impl RootActor {
                 }
             }
             other => Err(anyhow!(
-                "unknown #concourse command '{other}' (try: help, exits, dig, describe, exit-add, exit-del, delete, ctx, enter)"
+                "unknown #concourse command '{other}' (try: help, exits, dig, fill, exit, describe, delete, ctx, enter)"
             )),
         }
     }

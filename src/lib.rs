@@ -13,10 +13,10 @@ pub mod status;
 #[cfg(test)]
 mod tests {
     use crate::acl::{is_allowed, load_transport_acl_from_yaml};
-    use crate::channel::{ChannelEntryPolicy, RoomActor, RoomSpec};
+    use crate::channel::{ChannelEntryPolicy, RoomActor};
     use crate::config::RuntimeConfig;
     use crate::protocol::*;
-    use crate::root::{DigOutcome, RootActor, RootManifest, CONCOURSE_ROOM};
+    use crate::root::{RootActor, RootManifest, CONCOURSE_ROOM};
     use ma_core::{Did, SigningKey};
 
     #[test]
@@ -30,13 +30,15 @@ mod tests {
     #[test]
     fn only_owners_can_create_rooms() {
         let mut root = RootActor::new(["did:ma:owner".to_string()]);
+        root.set_runtime_did("did:ma:runtime");
         root.claim("did:ma:owner").expect("owner claim");
 
-        let spec_ok = RoomSpec::from_dig("rust desc:first_room").expect("valid dig");
-        let spec_denied = RoomSpec::from_dig("denied").expect("valid dig");
-
-        assert!(root.dig_entity("did:ma:owner", spec_ok).is_ok());
-        assert!(root.dig_entity("did:ma:user", spec_denied).is_err());
+        assert!(root
+            .dig_passage("did:ma:owner", CONCOURSE_ROOM, &["north", "to", "rust"])
+            .is_ok());
+        assert!(root
+            .dig_passage("did:ma:user", CONCOURSE_ROOM, &["south", "to", "denied"])
+            .is_err());
     }
 
     #[test]
@@ -106,13 +108,13 @@ acl_file: transport.acl.yaml
     #[test]
     fn root_manifest_persists_rooms_exits_and_props_only() {
         let mut root = RootActor::new(["did:ma:owner".to_string()]);
+        root.set_runtime_did("did:ma:runtime");
         root.claim("did:ma:owner").expect("owner claim");
-        root.dig_entity(
-            "did:ma:owner",
-            RoomSpec::from_dig("hub description:main_hub").expect("dig parse"),
-        )
-        .expect("dig entity");
-        root.enter_entity("did:ma:user", "hub", "{}")
+        root.dig_passage("did:ma:owner", CONCOURSE_ROOM, &["north", "to", "hub"])
+            .expect("dig room");
+        root.room_command("did:ma:owner", "hub", ":prop description main hub")
+            .expect("set description");
+        root.enter_entity("did:ma:owner", "hub", "{}")
             .expect("enter room");
         {
             let hub = root.entity_mut("hub").expect("dug room");
@@ -153,105 +155,76 @@ acl_file: transport.acl.yaml
     }
 
     #[test]
-    fn dig_parser_extracts_kind_and_options() {
-        let spec = RoomSpec::from_dig("bahner description:my_secret_room").expect("dig parse");
-        assert_eq!(spec.label, "bahner");
-        assert_eq!(spec.description, "my secret room");
-    }
-
-    #[test]
-    fn dig_parser_rejects_irc_binding_fields() {
-        let room_with_server = RoomSpec::from_dig("x server:localhost nick:foo join:#chan");
-        assert!(room_with_server.is_err());
-    }
-
-    #[test]
-    fn dig_parser_extracts_external_target() {
-        let spec = RoomSpec::from_dig("portal to did:ma:other#room-x").expect("dig parse");
-        assert_eq!(spec.label, "portal");
-        assert_eq!(spec.description, "");
-        assert_eq!(spec.target.as_deref(), Some("did:ma:other#room-x"));
-    }
-
-    #[test]
-    fn dig_parser_rejects_malformed_external_target() {
-        assert!(RoomSpec::from_dig("portal to").is_err());
-        assert!(RoomSpec::from_dig("portal to not-a-did").is_err());
-        assert!(RoomSpec::from_dig("portal to did:ma:other#room-x description:no").is_err());
-    }
-
-    #[test]
-    fn dig_parser_rejects_double_fragment_target() {
-        // A full room DID-URL already ends in its own fragment; appending
-        // another `#fragment` makes a malformed address that must fail at
-        // parse time rather than being stored as an undeliverable exit.
-        assert!(RoomSpec::from_dig("concourse to did:ma:other#room-a#concourse").is_err());
-        assert!(RoomSpec::from_dig("concourse to did:ma:other#room-a#").is_err());
-        assert!(RoomSpec::from_dig("concourse to did:ma:other").is_err());
+    fn dig_passage_rejects_malformed_targets() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        assert!(root
+            .dig_passage(owner, CONCOURSE_ROOM, &["portal", "to"])
+            .is_err());
+        assert!(root
+            .dig_passage(
+                owner,
+                CONCOURSE_ROOM,
+                &["portal", "to", "did:ma:other#room-a#concourse"]
+            )
+            .is_err());
     }
 
     #[test]
     fn concourse_command_digs_and_lists_exits() {
         let mut root = RootActor::new(["did:ma:owner".to_string()]);
+        root.set_runtime_did("did:ma:runtime");
         let dug = root
-            .concourse_command(
-                "did:ma:owner",
-                "dig bahner description:room_for_hidden_work",
-            )
+            .concourse_command("did:ma:owner", "dig north to bahner")
             .expect("dig from concourse");
-        assert!(dug.contains("entered bahner"));
+        assert!(dug.contains("dug passage"));
 
         let exits = root
             .concourse_command("did:ma:owner", "exits")
             .expect("list exits");
-        assert!(exits.contains("bahner"));
+        assert!(exits.contains("north -> did:ma:runtime#passage-"));
+
+        let filled = root
+            .concourse_command("did:ma:owner", "fill north")
+            .expect("fill exit");
+        assert!(filled.contains("filled north"));
+        let exits = root
+            .concourse_command("did:ma:owner", "exits")
+            .expect("list exits after fill");
+        assert_eq!(exits, "(no exits)");
     }
 
     #[test]
-    fn dig_enters_an_existing_room_without_recreating_it() {
+    fn dig_passage_reuses_an_existing_room_without_recreating_it() {
         let owner = "did:ma:owner";
-        let visitor = "did:ma:visitor";
         let mut root = RootActor::new([owner.to_string()]);
-        root.dig_or_enter(
-            owner,
-            RoomSpec::from_dig("lounge description:first_room").expect("room spec"),
-        )
-        .expect("owner creates room");
+        root.set_runtime_did("did:ma:runtime");
+        root.dig_passage(owner, CONCOURSE_ROOM, &["north", "to", "lounge"])
+            .expect("owner creates room");
+        let before = root.entities().count();
 
-        let outcome = root
-            .dig_or_enter(
-                visitor,
-                RoomSpec::from_dig("lounge").expect("existing room spec"),
-            )
-            .expect("visitor enters existing room");
-        let DigOutcome::Local {
-            fragment,
-            description,
-            ..
-        } = outcome
-        else {
-            panic!("expected a local room outcome");
-        };
-        assert_eq!(description, "first room");
-        assert_eq!(root.entities().filter(|room| *room == fragment).count(), 1);
+        root.dig_passage(owner, CONCOURSE_ROOM, &["east", "to", "lounge"])
+            .expect("second dig to existing room");
+        assert_eq!(root.entities().count(), before);
+        assert_eq!(root.room_snapshot("lounge").expect("lounge").exits.len(), 2);
     }
 
     #[test]
     fn dig_to_links_an_external_room() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
 
         let outcome = root
-            .dig_or_enter(
+            .dig_passage(
                 owner,
-                RoomSpec::from_dig("portal to did:ma:other#room-x").expect("dig spec"),
+                CONCOURSE_ROOM,
+                &["portal", "to", "did:ma:other#room-x"],
             )
             .expect("owner digs to external room");
-        let DigOutcome::Foreign { target, label } = outcome else {
-            panic!("expected a foreign room outcome");
-        };
-        assert_eq!(label, "portal");
-        assert_eq!(target, "did:ma:other#room-x");
+        assert_eq!(outcome.direction, "portal");
+        assert_eq!(outcome.destination_url, "did:ma:other#room-x");
 
         // The concourse exit points at the foreign DID-URL and no local room
         // was created for the target.
@@ -271,31 +244,22 @@ acl_file: transport.acl.yaml
     fn dig_to_overwrites_existing_exit_target() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
 
-        let first = root
-            .dig_or_enter(
-                owner,
-                RoomSpec::from_dig("portal to did:ma:other#room-x").expect("dig spec"),
-            )
-            .expect("first dig to external room");
-        let DigOutcome::Foreign { target, label } = first else {
-            panic!("expected a foreign room outcome");
-        };
-        assert_eq!(label, "portal");
-        assert_eq!(target, "did:ma:other#room-x");
-
-        // Re-digging the same label to a new target is idempotent: it re-points
-        // the existing exit instead of erroring or adding a duplicate.
+        root.dig_passage(
+            owner,
+            CONCOURSE_ROOM,
+            &["portal", "to", "did:ma:other#room-x"],
+        )
+        .expect("first dig to external room");
         let second = root
-            .dig_or_enter(
+            .dig_passage(
                 owner,
-                RoomSpec::from_dig("portal to did:ma:other#room-y").expect("dig spec"),
+                CONCOURSE_ROOM,
+                &["portal", "to", "did:ma:other#room-y"],
             )
             .expect("second dig to external room");
-        let DigOutcome::Foreign { target, .. } = second else {
-            panic!("expected a foreign room outcome");
-        };
-        assert_eq!(target, "did:ma:other#room-y");
+        assert_eq!(second.destination_url, "did:ma:other#room-y");
 
         let concourse = root
             .room_snapshot(CONCOURSE_ROOM)
@@ -314,10 +278,12 @@ acl_file: transport.acl.yaml
         let owner = "did:ma:owner";
         let visitor = "did:ma:visitor";
         let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
 
-        let result = root.dig_or_enter(
+        let result = root.dig_passage(
             visitor,
-            RoomSpec::from_dig("portal to did:ma:other#room-x").expect("dig spec"),
+            CONCOURSE_ROOM,
+            &["portal", "to", "did:ma:other#room-x"],
         );
         assert!(result.is_err());
     }
@@ -326,8 +292,10 @@ acl_file: transport.acl.yaml
     fn entered_room_supports_essential_commands() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig lounge description:a_quiet_room")
+        root.concourse_command(owner, "dig north to lounge")
             .expect("dig lounge");
+        root.room_command(owner, "lounge", ":prop description a quiet room")
+            .expect("set description");
         root.enter_entity(owner, "lounge", "{}")
             .expect("enter lounge");
 
@@ -335,7 +303,7 @@ acl_file: transport.acl.yaml
             .room_command(owner, "lounge", ":look")
             .expect("look around");
         assert!(look.contains("lounge\na quiet room"));
-        assert!(look.contains("(no exits)"));
+        assert!(look.contains("north ->"));
         assert!(root.room_command(owner, "lounge", ":say hello").is_ok());
         assert!(root.room_command(owner, "lounge", ":emote waves").is_ok());
         assert_eq!(
@@ -349,7 +317,7 @@ acl_file: transport.acl.yaml
     fn room_builds_irc_configuration_incrementally() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig lounge")
+        root.concourse_command(owner, "dig north to lounge")
             .expect("dig lounge");
 
         assert!(root.room_command(owner, "lounge", ":irc-connect").is_err());
@@ -373,7 +341,7 @@ acl_file: transport.acl.yaml
         let owner = "did:ma:owner";
         let visitor = "did:ma:visitor";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig lounge")
+        root.concourse_command(owner, "dig north to lounge")
             .expect("dig lounge");
 
         root.room_command(owner, "lounge", ":irc-server irc://127.0.0.1:6667")
@@ -395,8 +363,10 @@ acl_file: transport.acl.yaml
         let owner = "did:ma:owner";
         let visitor = "did:ma:visitor";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig alpha description:first_room")
+        root.concourse_command(owner, "dig north to alpha")
             .expect("dig alpha");
+        root.room_command(owner, "alpha", ":prop description first room")
+            .expect("set description");
 
         assert_eq!(
             root.room_snapshot("alpha").expect("alpha").owner.as_deref(),
@@ -450,18 +420,20 @@ acl_file: transport.acl.yaml
     fn only_room_owner_can_dig_from_room() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig alpha")
+        root.set_runtime_did("did:ma:runtime");
+        root.concourse_command(owner, "dig north to alpha")
             .expect("dig alpha");
 
         // Assign the room to alice; now only alice can dig from it.
         root.room_command(owner, "alpha", ":owner did:ma:alice")
             .expect("assign owner");
 
-        let beta = RoomSpec::from_dig("beta description:second_room").expect("beta spec");
         assert!(root
-            .dig_from_room("did:ma:alice", "alpha", beta.clone())
+            .dig_passage("did:ma:alice", "alpha", &["north", "to", "beta"])
             .is_ok());
-        assert!(root.dig_from_room("did:ma:bob", "alpha", beta).is_err());
+        assert!(root
+            .dig_passage("did:ma:bob", "alpha", &["east", "to", "gamma"])
+            .is_err());
     }
 
     #[test]
@@ -469,7 +441,7 @@ acl_file: transport.acl.yaml
         let owner = "did:ma:owner";
         let visitor = "did:ma:visitor";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig alpha")
+        root.concourse_command(owner, "dig north to alpha")
             .expect("dig alpha");
 
         assert!(root
@@ -482,6 +454,10 @@ acl_file: transport.acl.yaml
         assert!(root
             .room_command(visitor, "alpha", ":unlock s3cret")
             .is_ok());
+        root.entity_mut("alpha")
+            .expect("alpha room")
+            .policy
+            .allow_did(visitor);
         assert!(root.enter_entity(visitor, "alpha", "{}").is_ok());
 
         // The room owner may unlock without presenting the secret.
@@ -494,7 +470,7 @@ acl_file: transport.acl.yaml
     #[test]
     fn entities_use_kind_prefixed_fragments() {
         let mut root = RootActor::new(["did:ma:owner".to_string()]);
-        root.concourse_command("did:ma:owner", "dig hidden description:secret")
+        root.concourse_command("did:ma:owner", "dig north to hidden")
             .expect("dig hidden");
 
         let fragments = root.entities().collect::<Vec<_>>();
@@ -512,13 +488,19 @@ acl_file: transport.acl.yaml
     #[test]
     fn room_ctx_contains_exits_and_optional_irc_binding() {
         let mut root = RootActor::new(["did:ma:owner".to_string()]);
-        root.concourse_command("did:ma:owner", "dig alpha description:alpha_room")
+        root.concourse_command("did:ma:owner", "dig north to alpha")
             .expect("dig alpha");
-        root.concourse_command("did:ma:owner", "dig beta description:beta_room")
+        root.concourse_command("did:ma:owner", "dig east to beta")
             .expect("dig beta");
+        root.room_command("did:ma:owner", "alpha", ":prop description alpha room")
+            .expect("set description");
 
-        root.concourse_command("did:ma:owner", "exit-add alpha north did:ma:runtime#room2")
-            .expect("exit add");
+        root.dig_passage(
+            "did:ma:owner",
+            "alpha",
+            &["north", "to", "did:ma:runtime#room2"],
+        )
+        .expect("exit add");
 
         root.room_command("did:ma:owner", "alpha", ":irc-server irc://127.0.0.1")
             .expect("set IRC server");
@@ -538,10 +520,16 @@ acl_file: transport.acl.yaml
     #[test]
     fn room_graph_snapshot_contains_concourse_and_dug_rooms() {
         let mut root = RootActor::new(["did:ma:owner".to_string()]);
-        root.concourse_command("did:ma:owner", "dig alpha description:alpha_room")
+        root.concourse_command("did:ma:owner", "dig north to alpha")
             .expect("dig alpha");
-        root.concourse_command("did:ma:owner", "exit-add alpha north did:ma:runtime#north")
-            .expect("add exit");
+        root.room_command("did:ma:owner", "alpha", ":prop description alpha room")
+            .expect("set description");
+        root.dig_passage(
+            "did:ma:owner",
+            "alpha",
+            &["north", "to", "did:ma:runtime#north"],
+        )
+        .expect("add exit");
 
         let snapshot = root.room_graph_snapshot();
         assert!(snapshot.rooms.iter().any(|room| room.is_concourse));
@@ -561,7 +549,7 @@ acl_file: transport.acl.yaml
     fn digging_a_room_links_concourse_exit_and_traverses_full_url() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig lounge description:lounge_room")
+        root.concourse_command(owner, "dig lounge to lounge")
             .expect("dig lounge");
 
         let concourse = root
@@ -573,25 +561,26 @@ acl_file: transport.acl.yaml
             .find(|exit| exit.name == "lounge")
             .expect("concourse exit for lounge");
         assert!(
-            exit.fragment.starts_with("#exit-"),
+            exit.fragment.starts_with("#passage-"),
             "exit fragment: {}",
             exit.fragment
         );
 
         let room = root.room_snapshot("lounge").expect("lounge snapshot");
-        let reply = root
-            .exit_traverse(&exit.fragment, owner, None, "did:ma:runtime")
-            .expect("traverse");
-        assert!(reply.parent.starts_with("did:ma:runtime#room-"));
-        assert_eq!(reply.parent, format!("did:ma:runtime{}", room.fragment));
-        assert_eq!(reply.direction, "lounge");
+        let passage = root.find_passage(&exit.fragment).expect("passage");
+        assert!(room.fragment.starts_with("#room-"));
+        assert!(passage
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint == &room.fragment));
+        assert_eq!(exit.name, "lounge");
     }
 
     #[test]
     fn exit_target_resolves_to_full_room_url() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig alpha description:alpha_room")
+        root.concourse_command(owner, "dig north to alpha")
             .expect("dig alpha");
 
         let room = root.room_snapshot("alpha").expect("alpha snapshot");
@@ -611,15 +600,17 @@ acl_file: transport.acl.yaml
     fn room_snapshot_exposes_exits_and_presence() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig alpha description:alpha_room")
+        root.concourse_command(owner, "dig north to alpha")
             .expect("dig alpha");
-        root.concourse_command(owner, "exit-add alpha north did:ma:other#room2")
+        root.dig_passage(owner, "alpha", &["north", "to", "did:ma:other#room2"])
             .expect("exit add");
+        root.enter_entity(owner, "alpha", "{}")
+            .expect("enter alpha");
 
         let snapshot = root.room_snapshot("alpha").expect("alpha snapshot");
         assert_eq!(snapshot.label, "alpha");
         assert_eq!(snapshot.exits.len(), 1);
-        assert!(snapshot.exits[0].fragment.starts_with("#exit-"));
+        assert!(snapshot.exits[0].fragment.starts_with("#passage-"));
         assert!(snapshot.presence.iter().any(|p| p.did == owner));
     }
 
@@ -760,13 +751,13 @@ acl_file: transport.acl.yaml
     fn deleting_a_room_cleans_concourse_exit() {
         let owner = "did:ma:owner";
         let mut root = RootActor::new([owner.to_string()]);
-        root.concourse_command(owner, "dig scrap description:to_delete")
+        root.concourse_command(owner, "dig north to scrap")
             .expect("dig scrap");
 
         let concourse = root
             .room_snapshot(CONCOURSE_ROOM)
             .expect("concourse snapshot");
-        assert!(concourse.exits.iter().any(|exit| exit.name == "scrap"));
+        assert!(concourse.exits.iter().any(|exit| exit.name == "north"));
 
         root.concourse_command(owner, "delete scrap")
             .expect("delete scrap");
@@ -774,7 +765,7 @@ acl_file: transport.acl.yaml
         let concourse = root
             .room_snapshot(CONCOURSE_ROOM)
             .expect("concourse snapshot");
-        assert!(!concourse.exits.iter().any(|exit| exit.name == "scrap"));
+        assert!(!concourse.exits.iter().any(|exit| exit.name == "north"));
         assert!(root.room_snapshot("scrap").is_none());
     }
 }
