@@ -242,7 +242,7 @@ impl Verifier {
 }
 
 /// Extract the payload map and verify statement type/expiry fields.
-pub fn require_statement<'a>(payload: &'a CborValue, key: &str, expected: &str) -> Result<()> {
+pub fn require_statement(payload: &CborValue, key: &str, expected: &str) -> Result<()> {
     let value = text_field(payload, key)
         .ok_or_else(|| anyhow!("statement is missing text field '{key}'"))?;
     if value != expected {
@@ -308,6 +308,7 @@ pub fn copy_presentation_fields(source: &CborValue, target: &mut CborValue) {
 }
 
 /// Build a fresh child ctx from a stored or attested map.
+#[allow(clippy::too_many_arguments)]
 pub fn child_ctx(
     actor: &str,
     parent: &str,

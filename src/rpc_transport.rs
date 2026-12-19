@@ -91,13 +91,9 @@ pub async fn run_rpc_loop(
                 );
                 continue;
             }
-            if let Some(reply_to) = message.reply_to.clone() {
-                let waiter = runtime.pending_replies.lock().await.remove(&reply_to);
-                if let Some(waiter) = waiter {
-                    let _ = waiter.send(message);
-                    continue;
-                }
-            }
+            let Some(message) = route_incoming(&runtime.pending_replies, message).await else {
+                continue;
+            };
             debug!(from = %message.from, to = %message.to, id = %message.id, "dispatching actor message");
             if let Err(error) = handle_rpc_message(&runtime, &root, &message).await {
                 warn!(error = %error, from = %message.from, id = %message.id, "rpc handler error");
@@ -105,6 +101,34 @@ pub async fn run_rpc_loop(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+}
+
+/// Deliver a reply to its waiting requester, or return a message that should
+/// be dispatched as a new command.
+///
+/// Fire-and-forget requests (`send_term`) have no waiter. Their replies must
+/// be dropped: dispatching one as a command makes the recipient answer with an
+/// error, which becomes the next reply, and so on forever.
+async fn route_incoming(
+    pending_replies: &tokio::sync::Mutex<HashMap<String, oneshot::Sender<Message>>>,
+    message: Message,
+) -> Option<Message> {
+    let Some(reply_to) = message.reply_to.clone() else {
+        return Some(message);
+    };
+    match pending_replies.lock().await.remove(&reply_to) {
+        Some(waiter) => {
+            let _ = waiter.send(message);
+        }
+        None => {
+            debug!(
+                reply_to = %reply_to,
+                from = %message.from,
+                "ignoring unawaited reply"
+            );
+        }
+    }
+    None
 }
 
 async fn handle_rpc_message(
@@ -1038,11 +1062,11 @@ fn parse_term(term: &CborValue) -> Result<(String, Vec<String>, Vec<CborValue>)>
     }
 }
 
-fn raw_arg<'a>(args: &'a [CborValue], index: usize) -> Option<&'a CborValue> {
+fn raw_arg(args: &[CborValue], index: usize) -> Option<&CborValue> {
     args.get(index)
 }
 
-fn raw_text<'a>(args: &'a [CborValue], index: usize) -> Option<&'a str> {
+fn raw_text(args: &[CborValue], index: usize) -> Option<&str> {
     match args.get(index)? {
         CborValue::Text(text) => Some(text.as_str()),
         _ => None,
@@ -1771,7 +1795,7 @@ async fn source_room_leave_approval(
     let Some(room) = guard.entity_mut(room_fragment) else {
         return error_tuple("entity not found");
     };
-    if !room.has_passage_exit(&sender, &runtime.runtime_did) {
+    if !room.has_passage_exit(sender, &runtime.runtime_did) {
         return error_tuple("passage is not registered in this room's exits");
     }
     if let Some(att_rev) = child_rev(child) {
@@ -1782,7 +1806,7 @@ async fn source_room_leave_approval(
         }
     }
     room.leave(&intent.did);
-    Ok(encode_cbor(&ctext(":ok"))?)
+    encode_cbor(&ctext(":ok"))
 }
 
 fn payload_has_field(payload: &CborValue, key: &str) -> bool {
@@ -2459,4 +2483,51 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message_with_reply(reply_to: Option<&str>) -> Message {
+        Message {
+            id: "msg-1".to_string(),
+            protocol: INBOX_PROTOCOL_ID.to_string(),
+            message_type: MESSAGE_TYPE_MESSAGE.to_string(),
+            from: "did:ma:runtime#concourse".to_string(),
+            to: "did:ma:runtime#passage-x".to_string(),
+            created_at: 1,
+            exp: 0,
+            content_type: CONTENT_TYPE_TERM.to_string(),
+            reply_to: reply_to.map(str::to_string),
+            content: Vec::new(),
+            signature: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unawaited_reply_is_not_dispatched() {
+        let pending = tokio::sync::Mutex::new(HashMap::new());
+        let routed = route_incoming(&pending, message_with_reply(Some("unknown-request"))).await;
+        assert!(routed.is_none());
+    }
+
+    #[tokio::test]
+    async fn awaited_reply_is_delivered_to_waiter() {
+        let pending = tokio::sync::Mutex::new(HashMap::new());
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert("request-1".to_string(), tx);
+        let routed = route_incoming(&pending, message_with_reply(Some("request-1"))).await;
+        assert!(routed.is_none());
+        let delivered = rx.await.expect("waiter receives reply");
+        assert_eq!(delivered.reply_to.as_deref(), Some("request-1"));
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_without_reply_to_is_dispatched() {
+        let pending = tokio::sync::Mutex::new(HashMap::new());
+        let routed = route_incoming(&pending, message_with_reply(None)).await;
+        assert!(routed.is_some());
+    }
 }

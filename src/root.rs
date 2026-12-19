@@ -666,7 +666,7 @@ impl RootActor {
             if let Some(passage) = self.passages.get_mut(&passage_fragment) {
                 passage.remove_endpoint(&source_url);
             }
-            return Ok(passage_url);
+            Ok(passage_url)
         }
     }
 
