@@ -11,7 +11,7 @@ ciborium = "0.2"
 clap = { version = "4", features = ["derive"] }
 ma-core = { version = "^0.17", default-features = false, features = ["acl", "config", "kubo", "iroh"] }
 nanoid = "0.5"
-noyalib = { version = "0.0", features = ["compat-serde-yaml"] }
+noyalib = { version = "0.0.63", features = ["compat-serde-yaml"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "query"] }
 rustls = "0.23"
 serde = { version = "1", features = ["derive"] }
