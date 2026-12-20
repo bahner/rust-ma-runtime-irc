@@ -1,0 +1,17 @@
+Source: ma-irc
+Section: net
+Priority: optional
+Maintainer: Lars Bahner <bahner@debian.org>
+Build-Depends: debhelper-compat (= 13), cargo, rustc, pkg-config
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/bahner/rust-ma-runtime-irc
+
+Package: ma-irc
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}, adduser
+Recommends: logrotate
+Description: IRC-focused ma runtime daemon
+ The ma-irc runtime hosts IRC-backed room actors, publishes its did:ma
+ identity through IPFS/IPNS, and exchanges signed, encrypted messages over
+ iroh.

@@ -1,0 +1,24 @@
+[Unit]
+Description=ma-irc runtime daemon
+Documentation=https://github.com/bahner/rust-ma-runtime-irc
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ma
+Group=ma
+Environment=XDG_CONFIG_HOME=/etc
+Environment=XDG_DATA_HOME=/var/log
+ExecStart=/usr/bin/ma-irc --config /etc/ma/irc.yaml --log-file /var/log/ma/irc.log
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/etc/ma /var/log/ma
+
+[Install]
+WantedBy=multi-user.target

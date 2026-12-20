@@ -1,0 +1,18 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@ --without=build-stamp
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+	@:
+
+override_dh_auto_install:
+	install -D -m 0755 target/release/ma-irc debian/ma-irc/usr/bin/ma-irc
+
+override_dh_auto_clean:
+	cargo clean
