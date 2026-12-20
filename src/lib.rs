@@ -16,7 +16,7 @@ mod tests {
     use crate::channel::{ChannelEntryPolicy, RoomActor, RoomExit, RoomManifest};
     use crate::config::RuntimeConfig;
     use crate::protocol::*;
-    use crate::root::{RootActor, RootManifest, CONCOURSE_ROOM};
+    use crate::root::{RecycledEntity, RootActor, RootManifest, CONCOURSE_ROOM};
     use ma_core::{Did, SigningKey};
 
     #[test]
@@ -1147,5 +1147,86 @@ acl_file: transport.acl.yaml
             .expect("concourse snapshot");
         assert!(!concourse.exits.iter().any(|exit| exit.name == "north"));
         assert!(root.room_snapshot("scrap").is_none());
+    }
+
+    #[test]
+    fn recycle_room_removes_room_passages_and_exits() {
+        let owner = "did:ma:owner";
+        let visitor = "did:ma:visitor";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.concourse_command(owner, "dig north to scrap")
+            .expect("dig scrap");
+        let scrap = root.room_snapshot("scrap").expect("scrap");
+        let exit = root
+            .room_snapshot(CONCOURSE_ROOM)
+            .expect("concourse")
+            .exits
+            .into_iter()
+            .next()
+            .expect("concourse exit");
+        let passage_fragment = exit.passage_fragment().to_string();
+
+        assert!(root.recycle_entity(visitor, &scrap.fragment).is_err());
+        assert!(root.recycle_entity(owner, CONCOURSE_ROOM).is_err());
+
+        let recycled = root
+            .recycle_entity(owner, &scrap.fragment)
+            .expect("recycle room");
+        assert!(matches!(recycled, RecycledEntity::Room { .. }));
+        assert!(root.room_snapshot("scrap").is_none());
+        assert!(root.find_passage(&passage_fragment).is_none());
+        assert!(root
+            .room_snapshot(CONCOURSE_ROOM)
+            .expect("concourse")
+            .exits
+            .is_empty());
+    }
+
+    #[test]
+    fn recycle_passage_removes_exits_that_reference_it() {
+        let owner = "did:ma:owner";
+        let visitor = "did:ma:visitor";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.concourse_command(owner, "dig north to alpha")
+            .expect("dig alpha");
+        root.concourse_command(owner, "dig east to beta")
+            .expect("dig beta");
+        let east = root
+            .room_snapshot(CONCOURSE_ROOM)
+            .expect("concourse")
+            .exits
+            .into_iter()
+            .find(|exit| exit.name == "east")
+            .expect("east exit");
+        let passage_fragment = east.passage_fragment().to_string();
+
+        assert!(root.recycle_entity(visitor, &passage_fragment).is_err());
+
+        let recycled = root
+            .recycle_entity(owner, &passage_fragment)
+            .expect("recycle passage");
+        assert!(matches!(recycled, RecycledEntity::Passage { .. }));
+        assert!(root.find_passage(&passage_fragment).is_none());
+        let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
+        assert!(!concourse.exits.iter().any(|exit| exit.name == "east"));
+        assert!(concourse.exits.iter().any(|exit| exit.name == "north"));
+    }
+
+    #[test]
+    fn room_owner_can_recycle_own_room() {
+        let owner = "did:ma:owner";
+        let alice = "did:ma:alice";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        root.concourse_command(owner, "dig north to alpha")
+            .expect("dig alpha");
+        root.room_command(owner, "alpha", &format!(":owner {alice}"))
+            .expect("assign owner");
+        let fragment = root.room_snapshot("alpha").expect("alpha").fragment;
+
+        assert!(root.recycle_entity(alice, &fragment).is_ok());
+        assert!(root.room_snapshot("alpha").is_none());
     }
 }

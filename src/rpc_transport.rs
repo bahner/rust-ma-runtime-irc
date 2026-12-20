@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use crate::bridge::{spawn_room_bridge, BridgeMessage};
 use crate::channel::{IrcBinding, PresenceRecord};
 use crate::protocol::*;
-use crate::root::{RoomSnapshot, RootActor, TraverseReply};
+use crate::root::{RecycledEntity, RoomSnapshot, RootActor, TraverseReply};
 
 #[derive(Clone)]
 pub struct RpcRuntime {
@@ -348,6 +348,25 @@ async fn handle_rpc_message(
             info!(from = %message.from, fragment, verb = %verb, "handling room/exit command");
 
             let room_fragment = format!("#{fragment}");
+            if verb == ":recycle" {
+                let result = root
+                    .lock()
+                    .await
+                    .recycle_entity(&message.from, &room_fragment);
+                let payload = match result {
+                    Ok(recycled) => {
+                        if let RecycledEntity::Room { fragment, .. } = &recycled {
+                            stop_room_bridge(runtime, fragment).await;
+                        }
+                        encode_cbor(&ctext(":ok"))?
+                    }
+                    Err(error) => error_tuple(error.to_string())?,
+                };
+                let from_actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                send_reply(runtime, &from_actor, &message.from, &message.id, &payload).await?;
+                return Ok(());
+            }
+
             if root.lock().await.has_passage(&room_fragment) {
                 handle_passage_message(
                     runtime,

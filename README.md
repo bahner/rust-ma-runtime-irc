@@ -56,6 +56,8 @@ The HTTP endpoint includes permissive CORS headers (`OPTIONS`, `GET`, `POST`) so
     while a verified commit causes the passage to remove the traveller from
     the source room and relay `[:child, <ctx>, <commit>]` to them.
   - `:exit` registers an existing passage and `:fill` removes/ends it.
+  - `:recycle` on any room or passage DID-URL removes that entity (owner or
+    runtime owner) and clears exits and passage endpoints that referenced it.
 - Uses `ma-core` ACL semantics for transport-level allow/deny checks.
 - Creates a default `#concourse` room on startup and bootstraps root's `start`
   prop to `did:ma:<runtime>#concourse` when unset.

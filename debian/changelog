@@ -1,3 +1,9 @@
+ma-irc (0.1.1) unstable; urgency=medium
+
+  * Add `:recycle` for rooms and passages.
+
+ -- Lars Bahner <bahner@debian.org>  Sun, 20 Dec 2026 17:27:35 +0100
+
 ma-irc (0.1.0-1) unstable; urgency=medium
 
   * Initial Debian package.

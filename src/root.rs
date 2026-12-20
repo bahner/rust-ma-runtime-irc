@@ -138,6 +138,13 @@ impl PassageActor {
     }
 }
 
+/// What a successful `:recycle` removed.
+#[derive(Debug, Clone)]
+pub enum RecycledEntity {
+    Room { fragment: String, label: String },
+    Passage { fragment: String },
+}
+
 /// The result of a standard lambda-ma `dig` building a passage.
 #[derive(Debug, Clone)]
 pub struct DigPassageOutcome {
@@ -863,32 +870,87 @@ impl RootActor {
         }
     }
 
-    pub fn delete_entity(&mut self, caller: &str, name_or_label: &str) -> Result<()> {
-        if !self.is_owner(caller) {
-            return Err(anyhow!("only owners may delete entities"));
-        }
-        let fragment = self.resolve_entity_fragment(name_or_label)?;
+    /// Recycle any local entity (room or passage) addressed by fragment.
+    ///
+    /// A room owner or a runtime owner may recycle a room; a passage owner or
+    /// a runtime owner may recycle a passage. Recycling a room removes exits
+    /// pointing at it everywhere, strips its URL from passage endpoints and
+    /// drops passages left with fewer than two endpoints. Recycling a passage
+    /// removes every local exit that referenced it.
+    pub fn recycle_entity(
+        &mut self,
+        caller: &str,
+        name_or_fragment: &str,
+    ) -> Result<RecycledEntity> {
+        let fragment = if self.entities.contains_key(name_or_fragment)
+            || self.passages.contains_key(name_or_fragment)
+        {
+            name_or_fragment.to_string()
+        } else if self
+            .passages
+            .contains_key(&format!("#{}", name_or_fragment.trim_start_matches('#')))
+        {
+            format!("#{}", name_or_fragment.trim_start_matches('#'))
+        } else {
+            self.resolve_entity_fragment(name_or_fragment)?
+        };
         if fragment == CONCOURSE_ROOM {
-            return Err(anyhow!("#concourse cannot be deleted"));
+            return Err(anyhow!("#concourse cannot be recycled"));
         }
-        let removed = self
-            .entities
-            .remove(fragment.as_str())
-            .ok_or_else(|| anyhow!("entity not found"))?;
-        let removed_fragment = fragment.clone();
-        let removed_label = removed.label.clone();
-        self.labels.remove(&removed_label);
-        // Drop exits that pointed at the deleted room (concourse links and
-        // any local fragment/label targets) so they never resolve to a dead
-        // address on the wire.
+
+        if self.entities.contains_key(fragment.as_str()) {
+            let (label, owner) = {
+                let room = self.entities.get(&fragment).expect("room exists");
+                (room.label.clone(), room.owner().map(str::to_string))
+            };
+            if !self.is_owner(caller) && owner.as_deref() != Some(caller) {
+                return Err(anyhow!("only the room owner may recycle a room"));
+            }
+            self.entities.remove(&fragment);
+            self.labels.remove(&label);
+            let room_url = self.actor_url(&fragment);
+            let mut orphaned_passages = Vec::new();
+            for (passage_fragment, passage) in self.passages.iter_mut() {
+                passage.remove_endpoint(&room_url);
+                if passage.endpoints.len() < 2 {
+                    orphaned_passages.push(passage_fragment.clone());
+                }
+            }
+            for passage_fragment in orphaned_passages {
+                self.passages.remove(&passage_fragment);
+                let passage_url = self.actor_url(&passage_fragment);
+                self.drop_passage_exits(&passage_fragment, &passage_url);
+            }
+            // Drop exits that pointed at the recycled room (concourse links and
+            // any local fragment/label targets) so they never resolve to a dead
+            // address on the wire.
+            for room in self.entities.values_mut() {
+                room.exits.retain(|exit| {
+                    exit.target != fragment
+                        && exit.target != label
+                        && !exit.target.ends_with(fragment.as_str())
+                });
+            }
+            Ok(RecycledEntity::Room { fragment, label })
+        } else if let Some(passage) = self.passages.get(fragment.as_str()) {
+            if !self.is_owner(caller) && passage.owner.as_deref() != Some(caller) {
+                return Err(anyhow!("only the passage owner may recycle a passage"));
+            }
+            self.passages.remove(&fragment);
+            let passage_url = self.actor_url(&fragment);
+            self.drop_passage_exits(&fragment, &passage_url);
+            Ok(RecycledEntity::Passage { fragment })
+        } else {
+            Err(anyhow!("entity not found"))
+        }
+    }
+
+    fn drop_passage_exits(&mut self, passage_fragment: &str, passage_url: &str) {
         for room in self.entities.values_mut() {
             room.exits.retain(|exit| {
-                exit.target != removed_fragment
-                    && exit.target != removed_label
-                    && !exit.target.ends_with(removed_fragment.as_str())
+                exit.passage_fragment() != passage_fragment && exit.passage_url != passage_url
             });
         }
-        Ok(())
     }
 
     pub fn enter_entity(
@@ -995,12 +1057,12 @@ impl RootActor {
                 Ok(format!("updated description for {room}"))
             }
 
-            "delete" | "del" => {
+            "delete" | "del" | "recycle" => {
                 let Some(entity) = parts.next() else {
                     return Err(anyhow!("usage: delete <entity>"));
                 };
-                self.delete_entity(caller, entity)?;
-                Ok(format!("deleted {entity}"))
+                self.recycle_entity(caller, entity)?;
+                Ok(format!("recycled {entity}"))
             }
             "ctx" => {
                 let Some(room) = parts.next() else {
