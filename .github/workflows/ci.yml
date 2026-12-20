@@ -1,0 +1,187 @@
+# NOTE: Do not add a [patch.crates-io] ma-core path override here.
+# ma-irc builds against the published crates.io ma-core 0.17 line.
+
+name: CI / Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-lint-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-lint-
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked -- -D warnings
+
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            binary: ma-irc
+            ext: ""
+            test_args: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            binary: ma-irc.exe
+            ext: .exe
+            test_args: ""
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            binary: ma-irc
+            ext: ""
+            test_args: ""
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            binary: ma-irc
+            ext: ""
+            build: cross
+            test_args: ""
+            rustflags: ""
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            binary: ma-irc
+            ext: ""
+            build: cross
+            test_args: --no-run
+            rustflags: "-A linker-messages"
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            binary: ma-irc
+            ext: ""
+            test_args: --no-run
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ matrix.target }}-
+
+      - name: Install Linux target dependencies
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get install -y musl-tools
+
+      - name: Install cross
+        if: matrix.build == 'cross'
+        run: |
+          if ! command -v cross >/dev/null 2>&1; then
+            cargo install cross --locked
+          fi
+
+      - name: Build
+        if: matrix.build != 'cross'
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Cross build
+        if: matrix.build == 'cross'
+        run: cross build --release --locked --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+
+      - name: Test
+        if: matrix.build != 'cross'
+        run: cargo test --locked --target ${{ matrix.target }} ${{ matrix.test_args }}
+
+      - name: Cross test
+        if: matrix.build == 'cross'
+        run: cross test --locked --target ${{ matrix.target }} ${{ matrix.test_args }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+
+      - name: Prepare binary
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" \
+             "dist/ma-irc-${{ github.ref_name }}-${{ matrix.target }}${{ matrix.ext }}"
+
+      - name: Install Debian packaging tools
+        if: startsWith(github.ref, 'refs/tags/') && matrix.target == 'x86_64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y debhelper dpkg-dev
+
+      - name: Build Debian package (amd64)
+        if: startsWith(github.ref, 'refs/tags/') && matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          dpkg-buildpackage -b -d --no-sign
+          cp ../ma-irc_*.deb dist/
+
+      - name: Upload artifact
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v7
+        with:
+          name: ma-irc-${{ matrix.target }}
+          path: dist/
+
+  release:
+    name: GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist/
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
