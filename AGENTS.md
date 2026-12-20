@@ -17,6 +17,9 @@ identity and may publish its own DID document directly through Kubo/IPNS.
   XDG paths, secure persistence, and runtime identity keys. Never add a raw key
   file or derive secret storage from `--config`; on Linux ma-core stores the
   encrypted bundle at `~/.config/ma/irc.bin` by default.
+- Remember to update `debian/changelog` whenever a change is made so the
+  Debian package metadata stays current. Add or extend the entry describing
+  the change, including packaging, dependency, and licensing changes.
 
 ## DID document publication
 
