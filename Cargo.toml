@@ -2,7 +2,7 @@
 name = "ma-irc"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "IRC-focused ma runtime prototype with native root and channel actors"
 
 [dependencies]
