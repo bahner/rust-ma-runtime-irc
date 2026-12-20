@@ -1,2 +1,10 @@
 /target
 *.did.key
+
+# Debian build artifacts
+/debian/.debhelper/
+/debian/ma-irc/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/*.substvars
+/debian/*.debhelper

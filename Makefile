@@ -7,7 +7,11 @@ PREFIX   ?= /usr/local/bin
 RUN_ARGS ?=
 IPFS     ?= ipfs
 
-.PHONY: all build clean distclean fmt install lint release run test z-cid
+DEB_CHANGED_BY	:= $(shell if [ -n "$$DEBFULLNAME" ] && [ -n "$$DEBEMAIL" ]; then printf '%s <%s>' "$$DEBFULLNAME" "$$DEBEMAIL"; else printf '%s' 'ma-irc maintainers <maintainers@ma.invalid>'; fi)
+DEBSIGN_KEYID	?=
+DEB_SIGN_ARGS	:= $(if $(DEBSIGN_KEYID),-k$(DEBSIGN_KEYID))
+
+.PHONY: all audit build clean deb distclean fmt install lint release run test z-cid
 
 all: build
 
@@ -31,8 +35,14 @@ lint:
 	$(CARGO) clippy -- -D warnings
 	$(CARGO) fmt --check
 
+audit:
+	$(CARGO) audit --deny warnings
+
 test: lint
 	$(CARGO) test
+
+deb:
+	dpkg-buildpackage -b -nc -d $(DEB_SIGN_ARGS) --changed-by="$(DEB_CHANGED_BY)"
 
 clean:
 	$(CARGO) clean
@@ -48,3 +58,4 @@ z-cid:
 
 distclean: clean
 	rm -rf target
+	rm -rf debian/.debhelper debian/ma-irc debian/files debian/*.substvars debian/*.debhelper debian/debhelper-build-stamp
