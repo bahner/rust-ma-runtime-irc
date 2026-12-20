@@ -1,0 +1,12 @@
+# RUSTSEC-2026-0543: chrono is unmaintained.
+#
+# chrono is not a direct dependency of ma-irc. It is pulled in only for
+# Windows targets through ma-core -> iroh -> netwatch -> wmi: netwatch
+# declares a Windows-only chrono dependency and enables wmi's default
+# "chrono" feature (wmi offers an optional "time" feature, but netwatch
+# still declares chrono directly). Removing it needs an upstream netwatch
+# release; no published version drops it.
+#
+# Remove this ignore once netwatch/iroh no longer depend on chrono.
+[advisories]
+ignore = ["RUSTSEC-2026-0543"]
