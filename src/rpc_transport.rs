@@ -187,6 +187,14 @@ async fn handle_rpc_message(
     root: &Arc<tokio::sync::Mutex<RootActor>>,
     message: &Message,
 ) -> Result<()> {
+    if !is_full_did_url(&message.to) && !is_bare_did(&message.to) {
+        warn!(
+            from = %message.from,
+            to = %message.to,
+            "rejecting message with non-DID recipient"
+        );
+        return Ok(());
+    }
     let to = Did::try_from(message.to.as_str()).context("invalid RPC target did")?;
 
     let (_, payload) = decode_content(&message.content).context("decoding RPC multicodec")?;
@@ -608,7 +616,7 @@ async fn handle_rpc_message(
                                 .exits
                                 .iter()
                                 .map(|exit| {
-                                    let actor = format!("{}{}", runtime.runtime_did, exit.fragment);
+                                    let actor = exit.passage_url.clone();
                                     ctx_map(vec![
                                         ("actor", ctext(&actor)),
                                         ("kind", ctext("passage")),
@@ -729,13 +737,10 @@ async fn handle_rpc_message(
                     match guard.register_exit(&message.from, &room_fragment, name, passage_url) {
                         Ok(()) => {
                             let from_actor = format!("{}{}", runtime.runtime_did, room_fragment);
+                            let should_notify = guard.can_route_passage(passage_url);
                             drop(guard);
-                            let notice = term(":endpoint", vec![ctext(&from_actor)]);
-                            let passage_fragment = passage_url
-                                .split_once('#')
-                                .map(|(_, fragment)| format!("#{fragment}"))
-                                .unwrap_or_default();
-                            if root.lock().await.has_passage(&passage_fragment) {
+                            if should_notify {
+                                let notice = term(":endpoint", vec![ctext(&from_actor)]);
                                 let _ = send_term(runtime, &from_actor, passage_url, &notice).await;
                             }
                             encode_cbor(&ctext(":ok"))
@@ -769,7 +774,8 @@ async fn handle_rpc_message(
                                                 if let Some(room) = guard.entity_mut(&room_fragment)
                                                 {
                                                     room.exits.retain(|exit| {
-                                                        exit.fragment != passage_fragment
+                                                        exit.passage_fragment() != passage_fragment
+                                                            && exit.passage_url != passage_url
                                                     });
                                                     encode_cbor(&ctext(":ok"))
                                                 } else {
@@ -805,12 +811,8 @@ async fn handle_rpc_message(
                                         &request_fields,
                                     ) {
                                         let notice = term(":fill", vec![cbytes(&signed)]);
-                                        let passage_fragment = passage_url
-                                            .split_once('#')
-                                            .map(|(_, fragment)| format!("#{fragment}"))
-                                            .unwrap_or_default();
                                         drop(guard);
-                                        if root.lock().await.has_passage(&passage_fragment) {
+                                        if root.lock().await.can_route_passage(&passage_url) {
                                             let _ = send_term(
                                                 runtime,
                                                 &from_actor,
@@ -1269,8 +1271,7 @@ fn room_ctx_map(runtime_did: &str, snapshot: &RoomSnapshot) -> CborValue {
     }
     let mut exits: Vec<(CborValue, CborValue)> = Vec::new();
     for exit in &snapshot.exits {
-        let passage_url = format!("{runtime_did}{}", exit.fragment);
-        exits.push((ctext(&exit.name), ctext(&passage_url)));
+        exits.push((ctext(&exit.name), ctext(&exit.passage_url)));
     }
 
     let mut fields = vec![
@@ -1957,7 +1958,7 @@ async fn source_room_leave_intent(
         let Some(room) = guard.room_snapshot(room_fragment) else {
             return error_tuple("entity not found");
         };
-        if !room.has_passage_exit_for(&intent.passage, &runtime.runtime_did) {
+        if !room.has_passage_exit_for(&intent.passage) {
             return error_tuple("passage is not registered in this room's exits");
         }
         let Some(record) = room
@@ -2046,7 +2047,7 @@ async fn source_room_leave_approval(
     let Some(room) = guard.entity_mut(room_fragment) else {
         return error_tuple("entity not found");
     };
-    if !room.has_passage_exit(sender, &runtime.runtime_did) {
+    if !room.has_passage_exit(sender) {
         return error_tuple("passage is not registered in this room's exits");
     }
     if let Some(att_rev) = child_rev(child) {
@@ -2074,14 +2075,14 @@ fn payload_has_field(payload: &CborValue, key: &str) -> bool {
 }
 
 trait RoomSnapshotExt {
-    fn has_passage_exit_for(&self, passage_url: &str, runtime_did: &str) -> bool;
+    fn has_passage_exit_for(&self, passage_url: &str) -> bool;
 }
 
 impl RoomSnapshotExt for RoomSnapshot {
-    fn has_passage_exit_for(&self, passage_url: &str, runtime_did: &str) -> bool {
+    fn has_passage_exit_for(&self, passage_url: &str) -> bool {
         self.exits
             .iter()
-            .any(|exit| format!("{runtime_did}{}", exit.fragment) == passage_url)
+            .any(|exit| exit.passage_url == passage_url)
     }
 }
 

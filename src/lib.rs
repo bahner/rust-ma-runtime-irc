@@ -686,13 +686,13 @@ acl_file: transport.acl.yaml
             .find(|exit| exit.name == "lounge")
             .expect("concourse exit for lounge");
         assert!(
-            exit.fragment.starts_with("#passage-"),
+            exit.passage_fragment().starts_with("#passage-"),
             "exit fragment: {}",
-            exit.fragment
+            exit.passage_url
         );
 
         let room = root.room_snapshot("lounge").expect("lounge snapshot");
-        let passage = root.find_passage(&exit.fragment).expect("passage");
+        let passage = root.find_passage(exit.passage_fragment()).expect("passage");
         assert!(room.fragment.starts_with("#room-"));
         assert!(passage
             .endpoints
@@ -735,7 +735,9 @@ acl_file: transport.acl.yaml
         let snapshot = root.room_snapshot("alpha").expect("alpha snapshot");
         assert_eq!(snapshot.label, "alpha");
         assert_eq!(snapshot.exits.len(), 1);
-        assert!(snapshot.exits[0].fragment.starts_with("#passage-"));
+        assert!(snapshot.exits[0]
+            .passage_fragment()
+            .starts_with("#passage-"));
         assert!(snapshot.presence.iter().any(|p| p.did == owner));
     }
 
@@ -779,9 +781,9 @@ acl_file: transport.acl.yaml
             .iter()
             .find(|exit| exit.name == "north")
             .expect("north exit");
-        assert!(exit.fragment.starts_with("#passage-"));
+        assert!(exit.passage_fragment().starts_with("#passage-"));
 
-        let passage = root.find_passage(&exit.fragment).expect("passage");
+        let passage = root.find_passage(exit.passage_fragment()).expect("passage");
         assert_eq!(passage.endpoints.len(), 2);
         assert_eq!(passage.owner.as_deref(), Some(owner));
         assert!(passage.initial_endpoints.contains(&outcome.destination_url));
@@ -793,7 +795,7 @@ acl_file: transport.acl.yaml
             .iter()
             .find(|exit| exit.name == "south")
             .expect("back exit");
-        assert_eq!(back.fragment, exit.fragment);
+        assert_eq!(back.passage_url, exit.passage_url);
     }
 
     #[test]
@@ -803,15 +805,14 @@ acl_file: transport.acl.yaml
         root.set_runtime_did("did:ma:runtime");
         root.dig_passage(owner, CONCOURSE_ROOM, &["north", "to", "lounge"])
             .expect("dig passage");
-        let passage_fragment = root
+        let passage_url = root
             .room_snapshot(CONCOURSE_ROOM)
             .expect("concourse")
             .exits
             .into_iter()
             .find(|exit| exit.name == "north")
             .expect("north exit")
-            .fragment;
-        let passage_url = format!("did:ma:runtime{passage_fragment}");
+            .passage_url;
 
         let outcome = root
             .dig_passage(owner, CONCOURSE_ROOM, &[&passage_url, "Irc", "Concourse"])
@@ -822,7 +823,134 @@ acl_file: transport.acl.yaml
         let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
         assert_eq!(concourse.exits.len(), 1, "rename must not add an exit");
         assert_eq!(concourse.exits[0].name, "Irc Concourse");
-        assert_eq!(concourse.exits[0].fragment, passage_fragment);
+        assert_eq!(concourse.exits[0].passage_url, passage_url);
+    }
+
+    #[test]
+    fn dig_with_foreign_passage_did_rebinds_local_exit_in_place() {
+        let owner = "did:ma:owner";
+        let mut root = RootActor::new([owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        let passage_url = "did:ma:other#passage-d50f1e934b7650ea";
+        let passage_fragment = "#passage-d50f1e934b7650ea";
+
+        root.register_exit(owner, CONCOURSE_ROOM, "portal", passage_url)
+            .expect("register foreign passage");
+        assert!(
+            root.find_exit(passage_fragment).is_none(),
+            "foreign passages are not locally addressable exits"
+        );
+
+        let outcome = root
+            .dig_passage(
+                owner,
+                CONCOURSE_ROOM,
+                &[passage_url, "The", "Grand", "Concourse"],
+            )
+            .expect("rebind foreign passage");
+        assert!(outcome.rebind);
+        assert_eq!(outcome.direction, "The Grand Concourse");
+
+        let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
+        assert_eq!(concourse.exits.len(), 1, "rename must not add an exit");
+        let exit = &concourse.exits[0];
+        assert_eq!(exit.name, "The Grand Concourse");
+        assert_eq!(exit.passage_fragment(), passage_fragment);
+        assert_eq!(exit.passage_url, passage_url);
+
+        let exits = root.concourse_command(owner, "exits").expect("list exits");
+        assert!(exits.contains(&format!("The Grand Concourse -> {passage_url}")));
+
+        let filled = root
+            .fill_exit(owner, CONCOURSE_ROOM, "The Grand Concourse")
+            .expect("fill foreign exit");
+        assert_eq!(filled.as_deref(), Some(passage_url));
+        assert!(root
+            .room_snapshot(CONCOURSE_ROOM)
+            .expect("concourse")
+            .exits
+            .is_empty());
+
+        assert!(root
+            .dig_passage(
+                owner,
+                CONCOURSE_ROOM,
+                &["did:ma:runtime#passage-missing", "Nope"]
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn legacy_exit_fragment_deserialises_and_normalises_to_full_url() {
+        let exit: RoomExit = serde_json::from_str(
+            r##"{"name":"north","target":"did:ma:other#room-x","fragment":"#passage-legacy"}"##,
+        )
+        .expect("legacy exit deserialises");
+        assert_eq!(exit.passage_url, "#passage-legacy");
+
+        let manifest = RootManifest {
+            rooms: vec![RoomManifest {
+                fragment: CONCOURSE_ROOM.to_string(),
+                label: CONCOURSE_ROOM.to_string(),
+                props: std::collections::HashMap::new(),
+                exits: vec![exit],
+                irc: None,
+                children: Vec::new(),
+            }],
+            passages: Vec::new(),
+            root_props: std::collections::HashMap::new(),
+        };
+        let mut root = RootActor::from_manifest(manifest, ["did:ma:owner".to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+        let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
+        assert_eq!(
+            concourse.exits[0].passage_url,
+            "did:ma:runtime#passage-legacy"
+        );
+    }
+
+    #[test]
+    fn foreign_passage_exit_survives_manifest_restore() {
+        let owner = "did:ma:owner";
+        let passage_url = "did:ma:other#passage-d50f1e934b7650ea";
+        let manifest = RootManifest {
+            rooms: vec![RoomManifest {
+                fragment: CONCOURSE_ROOM.to_string(),
+                label: CONCOURSE_ROOM.to_string(),
+                props: [("name".to_string(), CONCOURSE_ROOM.to_string())]
+                    .into_iter()
+                    .collect(),
+                exits: vec![RoomExit {
+                    name: "grand".to_string(),
+                    target: String::new(),
+                    passage_url: passage_url.to_string(),
+                }],
+                irc: None,
+                children: Vec::new(),
+            }],
+            passages: Vec::new(),
+            root_props: std::collections::HashMap::new(),
+        };
+        let mut root = RootActor::from_manifest(manifest, [owner.to_string()]);
+        root.set_runtime_did("did:ma:runtime");
+
+        assert_eq!(
+            root.passages().count(),
+            0,
+            "foreign exit is not a local passage"
+        );
+        let concourse = root.room_snapshot(CONCOURSE_ROOM).expect("concourse");
+        assert_eq!(concourse.exits.len(), 1);
+        assert_eq!(concourse.exits[0].passage_url, passage_url);
+    }
+
+    #[test]
+    fn room_passage_exit_matches_foreign_passage_url() {
+        let mut room = RoomActor::new("#room-x", "room-x", ChannelEntryPolicy::open());
+        room.set_exit("grand", "", "did:ma:other#passage-d50f1e934b7650ea");
+
+        assert!(room.has_passage_exit("did:ma:other#passage-d50f1e934b7650ea"));
+        assert!(!room.has_passage_exit("did:ma:runtime#passage-d50f1e934b7650ea"));
     }
 
     #[test]
@@ -945,7 +1073,7 @@ acl_file: transport.acl.yaml
                     exits: vec![RoomExit {
                         name: "hackeriet".to_string(),
                         target: "#room-garden".to_string(),
-                        fragment: "#exit-legacy".to_string(),
+                        passage_url: "#exit-legacy".to_string(),
                     }],
                     irc: None,
                     children: Vec::new(),
@@ -976,8 +1104,14 @@ acl_file: transport.acl.yaml
             .iter()
             .find(|exit| exit.name == "hackeriet")
             .expect("hackeriet exit");
-        assert!(exit.fragment.starts_with("#passage-"), "{}", exit.fragment);
-        let passage = root.find_passage(&exit.fragment).expect("migrated passage");
+        assert!(
+            exit.passage_url.starts_with("did:ma:runtime#passage-"),
+            "{}",
+            exit.passage_url
+        );
+        let passage = root
+            .find_passage(exit.passage_fragment())
+            .expect("migrated passage");
         assert_eq!(
             passage.endpoints,
             vec![

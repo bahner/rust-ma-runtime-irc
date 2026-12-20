@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use nanoid::nanoid;
+
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -119,15 +119,57 @@ impl PresenceRecord {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RoomExit {
     /// Direction/name word clients resolve on (`go north`).
     pub name: String,
     /// Destination: a full DID-URL or a local room fragment/label.
     /// The wire layer always resolves this to a full DID-URL.
     pub target: String,
-    /// Addressable child fragment (`#exit-…`), dialable as `:traverse`.
-    pub fragment: String,
+    /// Full passage DID-URL (`did:ma:<runtime>#passage-…`).
+    pub passage_url: String,
+}
+
+impl<'de> Deserialize<'de> for RoomExit {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct StoredRoomExit {
+            name: String,
+            target: String,
+            #[serde(default)]
+            passage_url: Option<String>,
+            #[serde(default)]
+            fragment: Option<String>,
+        }
+        let stored = StoredRoomExit::deserialize(deserializer)?;
+        let passage_url = stored
+            .passage_url
+            .filter(|url| !url.is_empty())
+            .or(stored.fragment)
+            .unwrap_or_default();
+        Ok(RoomExit {
+            name: stored.name,
+            target: stored.target,
+            passage_url,
+        })
+    }
+}
+
+impl RoomExit {
+    /// Fragment part of the passage DID-URL, including `#`.
+    pub fn passage_fragment(&self) -> &str {
+        self.passage_url
+            .find('#')
+            .map(|index| &self.passage_url[index..])
+            .unwrap_or("")
+    }
+
+    pub fn is_local_passage(&self, runtime_did: &str) -> bool {
+        self.passage_url.starts_with(&format!("{runtime_did}#"))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -947,57 +989,44 @@ impl RoomActor {
         self.set_prop("description", &description);
     }
 
-    /// Ensure an exit named `name` leads to `target`. Idempotent: if an exit
-    /// with that name already exists it is re-pointed at the new target,
-    /// keeping its addressable `fragment` stable for clients that already
-    /// hold it; otherwise a fresh exit is created.
-    pub fn add_exit(&mut self, name: &str, target: &str) -> Result<()> {
-        if let Some(exit) = self.exits.iter_mut().find(|entry| entry.name == name) {
-            exit.target = target.to_string();
-        } else {
-            self.exits.push(RoomExit {
-                fragment: format!("#exit-{}", nanoid!(10)),
-                name: name.to_string(),
-                target: target.to_string(),
-            });
-        }
-        Ok(())
-    }
-
     /// Register an exit pointing at a passage actor. Replaces any existing
     /// exit with the same local name, drops any other local name for the same
-    /// passage so a passage is listed at most once, and makes the exit
-    /// addressable as the passage DID-URL on the wire.
-    pub fn set_exit(&mut self, name: &str, target: &str, passage_fragment: &str) {
+    /// passage so a passage is listed at most once, and stores the passage's
+    /// full DID-URL.
+    pub fn set_exit(&mut self, name: &str, target: &str, passage_url: &str) {
+        let passage_fragment = passage_url
+            .find('#')
+            .map(|index| &passage_url[index..])
+            .unwrap_or(passage_url);
         self.exits
-            .retain(|entry| entry.name == name || entry.fragment != passage_fragment);
+            .retain(|entry| entry.name == name || entry.passage_fragment() != passage_fragment);
         if let Some(exit) = self.exits.iter_mut().find(|entry| entry.name == name) {
             exit.target = target.to_string();
-            exit.fragment = passage_fragment.to_string();
+            exit.passage_url = passage_url.to_string();
         } else {
             self.exits.push(RoomExit {
-                fragment: passage_fragment.to_string(),
                 name: name.to_string(),
                 target: target.to_string(),
+                passage_url: passage_url.to_string(),
             });
         }
     }
 
     /// Add an exit only if no exit with that local name exists.
-    pub fn ensure_exit(&mut self, name: &str, target: &str, passage_fragment: &str) {
+    pub fn ensure_exit(&mut self, name: &str, target: &str, passage_url: &str) {
         if !self.exits.iter().any(|entry| entry.name == name) {
             self.exits.push(RoomExit {
-                fragment: passage_fragment.to_string(),
                 name: name.to_string(),
                 target: target.to_string(),
+                passage_url: passage_url.to_string(),
             });
         }
     }
 
-    pub fn has_passage_exit(&self, passage_url: &str, runtime_did: &str) -> bool {
+    pub fn has_passage_exit(&self, passage_url: &str) -> bool {
         self.exits
             .iter()
-            .any(|exit| format!("{runtime_did}{}", exit.fragment) == passage_url)
+            .any(|exit| exit.passage_url == passage_url)
     }
 
     pub fn exit_named(&self, name: &str) -> Option<&RoomExit> {

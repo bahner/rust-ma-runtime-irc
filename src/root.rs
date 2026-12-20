@@ -200,7 +200,25 @@ impl RootActor {
     /// legacy exits from restored manifests to passages.
     pub fn set_runtime_did(&mut self, runtime_did: &str) {
         self.runtime_did = runtime_did.to_string();
+        self.normalise_exit_passage_urls();
         self.migrate_legacy_exits();
+    }
+
+    /// Upgraded manifests stored only the bare `#passage-…` fragment on an
+    /// exit. Stored exit references are full passage DID-URLs, so resolve
+    /// legacy fragment values against this runtime's DID on restore.
+    fn normalise_exit_passage_urls(&mut self) {
+        if self.runtime_did.is_empty() {
+            return;
+        }
+        let runtime_did = self.runtime_did.clone();
+        for room in self.entities.values_mut() {
+            for exit in &mut room.exits {
+                if exit.passage_url.starts_with('#') {
+                    exit.passage_url = format!("{runtime_did}{}", exit.passage_url);
+                }
+            }
+        }
     }
 
     /// Upgrade exits from manifests written before passages existed.
@@ -218,16 +236,18 @@ impl RootActor {
         for (room_fragment, room) in &self.entities {
             let source_url = format!("{runtime_did}{room_fragment}");
             for exit in &room.exits {
-                if self.passages.contains_key(&exit.fragment) {
+                if !exit.is_local_passage(&runtime_did)
+                    || self.passages.contains_key(exit.passage_fragment())
+                {
                     continue;
                 }
                 let Some(destination_url) = self.room_url(&runtime_did, &exit.target) else {
                     continue;
                 };
-                let existing_passage_fragment = exit
-                    .fragment
+                let exit_fragment = exit.passage_fragment().to_string();
+                let existing_passage_fragment = exit_fragment
                     .starts_with("#passage-")
-                    .then(|| exit.fragment.clone());
+                    .then_some(exit_fragment);
                 legacy.push((
                     room_fragment.clone(),
                     exit.name.clone(),
@@ -248,7 +268,7 @@ impl RootActor {
             );
             if let Some(room) = self.entities.get_mut(&room_fragment) {
                 if let Some(exit) = room.exits.iter_mut().find(|exit| exit.name == exit_name) {
-                    exit.fragment = fragment;
+                    exit.passage_url = format!("{runtime_did}{fragment}");
                 }
             }
         }
@@ -480,6 +500,66 @@ impl RootActor {
         self.passages.remove(fragment)
     }
 
+    /// Return the local passage fragment when `passage_url` names a passage
+    /// this runtime hosts; foreign passage URLs yield `None`.
+    fn local_passage_fragment(&self, passage_url: &str) -> Option<String> {
+        let (authority, fragment) = passage_url.split_once('#')?;
+        if authority != self.runtime_did {
+            return None;
+        }
+        let fragment = format!("#{fragment}");
+        self.passages.contains_key(&fragment).then_some(fragment)
+    }
+
+    /// True when `passage_url` is a local passage we host or a passage in
+    /// another runtime that we can still address over RPC.
+    pub fn can_route_passage(&self, passage_url: &str) -> bool {
+        let Some((authority, fragment)) = passage_url.split_once('#') else {
+            return false;
+        };
+        authority != self.runtime_did || self.passages.contains_key(&format!("#{fragment}"))
+    }
+
+    /// Resolve the destination room for a passage exit. Local passages use the
+    /// other endpoint; foreign passages keep any target an existing exit had.
+    fn passage_exit_target(
+        &self,
+        source_fragment: &str,
+        passage_url: &str,
+        passage_fragment: &str,
+        local_passage_fragment: Option<&str>,
+    ) -> String {
+        let source_url = self.actor_url(source_fragment);
+        if let Some(fragment) = local_passage_fragment {
+            return self
+                .passages
+                .get(fragment)
+                .and_then(|passage| {
+                    passage
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| **endpoint != source_url)
+                })
+                .cloned()
+                .unwrap_or_default();
+        }
+        self.entities
+            .get(source_fragment)
+            .and_then(|room| {
+                let existing = room
+                    .exits
+                    .iter()
+                    .find(|exit| exit.passage_url == passage_url)
+                    .or_else(|| {
+                        room.exits
+                            .iter()
+                            .find(|exit| exit.passage_fragment() == passage_fragment)
+                    });
+                existing.map(|exit| exit.target.clone())
+            })
+            .unwrap_or_default()
+    }
+
     /// Standard lambda-ma `dig <direction> [to <name-or-did>] [back <direction>] [with ...]`.
     /// Creates a passage owned by the caller and, when `to` names no existing
     /// room, a new private room owned by the caller. Does not enter either
@@ -510,9 +590,14 @@ impl RootActor {
             return Err(anyhow!("dig requires a direction or passage DID-URL"));
         };
 
-        // `dig <passage-did-url> <name...>` rebinds an existing local exit.
-        // Every remaining word is part of the cosmetic local name.
+        // `dig <passage-did-url> <name...>` rebinds an existing passage under
+        // a local exit name. Every remaining word is part of the cosmetic name.
         if first.starts_with("did:") {
+            if !crate::protocol::is_full_did_url(first) {
+                return Err(anyhow!(
+                    "passage must be a full DID-URL (did:ma:...#fragment)"
+                ));
+            }
             let name = tokens.get(1..).unwrap_or_default().join(" ");
             let name = name.trim();
             if name.is_empty() {
@@ -521,32 +606,31 @@ impl RootActor {
             if name.starts_with("did:") {
                 return Err(anyhow!("the local exit name must not be a DID or DID-URL"));
             }
-            let passage_fragment = first
+            let (passage_authority, fragment) = first
                 .split_once('#')
-                .map(|(_, fragment)| format!("#{fragment}"))
                 .ok_or_else(|| anyhow!("passage DID-URL needs a fragment"))?;
-            if !self.passages.contains_key(&passage_fragment) {
+            let passage_fragment = format!("#{fragment}");
+            let local_passage_fragment = self.local_passage_fragment(first);
+            let foreign = passage_authority != self.runtime_did;
+            if !foreign && local_passage_fragment.is_none() {
                 return Err(anyhow!("unknown passage '{first}'"));
             }
             let source_url = self.actor_url(&source_fragment);
-            let target = self
-                .passages
-                .get(&passage_fragment)
-                .and_then(|passage| {
-                    passage
-                        .endpoints
-                        .iter()
-                        .find(|endpoint| **endpoint != source_url)
-                })
-                .cloned()
-                .unwrap_or_default();
+            let target = self.passage_exit_target(
+                &source_fragment,
+                first,
+                &passage_fragment,
+                local_passage_fragment.as_deref(),
+            );
             let room = self
                 .entities
                 .get_mut(&source_fragment)
                 .ok_or_else(|| anyhow!("entity not found"))?;
-            room.set_exit(name, &target, &passage_fragment);
-            if let Some(passage) = self.passages.get_mut(&passage_fragment) {
-                passage.add_endpoint(&source_url);
+            room.set_exit(name, &target, first);
+            if let Some(fragment) = &local_passage_fragment {
+                if let Some(passage) = self.passages.get_mut(fragment) {
+                    passage.add_endpoint(&source_url);
+                }
             }
             return Ok(DigPassageOutcome {
                 direction: name.to_string(),
@@ -663,16 +747,17 @@ impl RootActor {
             ),
         );
 
+        let passage_url = self.actor_url(&passage_fragment);
         let target_for_exit = destination_fragment
             .clone()
             .unwrap_or_else(|| destination_url.clone());
         if let Some(room) = self.entities.get_mut(&source_fragment) {
-            room.set_exit(&direction, &target_for_exit, &passage_fragment);
+            room.set_exit(&direction, &target_for_exit, &passage_url);
         }
         if let Some(dest_fragment) = destination_fragment.as_deref() {
             let back_direction = parsed.back.as_deref().unwrap_or(&direction);
             if let Some(room) = self.entities.get_mut(dest_fragment) {
-                room.ensure_exit(back_direction, &source_fragment, &passage_fragment);
+                room.ensure_exit(back_direction, &source_fragment, &passage_url);
             }
         }
 
@@ -695,7 +780,7 @@ impl RootActor {
     ) -> Result<Option<String>> {
         let source_fragment = self.resolve_entity_fragment(source)?;
         let source_url = self.actor_url(&source_fragment);
-        {
+        let (passage_fragment, passage_url) = {
             let room = self
                 .entities
                 .get(&source_fragment)
@@ -706,19 +791,21 @@ impl RootActor {
             let Some(exit) = room.exit_named(direction) else {
                 return Err(anyhow!("exit not found"));
             };
-            let passage_fragment = exit.fragment.clone();
-            self.entities
-                .get_mut(&source_fragment)
-                .expect("room exists")
-                .remove_exit(direction)?;
-            let passage_url = passage_fragment
-                .strip_prefix('#')
-                .map(|fragment| format!("{}#{fragment}", self.runtime_did));
+            (
+                exit.passage_fragment().to_string(),
+                exit.passage_url.clone(),
+            )
+        };
+        self.entities
+            .get_mut(&source_fragment)
+            .expect("room exists")
+            .remove_exit(direction)?;
+        if self.local_passage_fragment(&passage_url).is_some() {
             if let Some(passage) = self.passages.get_mut(&passage_fragment) {
                 passage.remove_endpoint(&source_url);
             }
-            Ok(passage_url)
         }
+        Ok(Some(passage_url))
     }
 
     /// Register an existing passage DID-URL as a local exit.
@@ -745,23 +832,22 @@ impl RootActor {
             .map(|(_, fragment)| format!("#{fragment}"))
             .ok_or_else(|| anyhow!("passage DID-URL needs a fragment"))?;
         let source_url = self.actor_url(&source_fragment);
-        let target = if let Some(passage) = self.passages.get(&passage_fragment) {
-            passage
-                .endpoints
-                .iter()
-                .find(|endpoint| **endpoint != source_url)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let local_passage_fragment = self.local_passage_fragment(passage_url);
+        let target = self.passage_exit_target(
+            &source_fragment,
+            passage_url,
+            &passage_fragment,
+            local_passage_fragment.as_deref(),
+        );
         let room = self
             .entities
             .get_mut(&source_fragment)
             .ok_or_else(|| anyhow!("entity not found"))?;
-        room.set_exit(name, &target, &passage_fragment);
-        if let Some(passage) = self.passages.get_mut(&passage_fragment) {
-            passage.add_endpoint(&source_url);
+        room.set_exit(name, &target, passage_url);
+        if let Some(fragment) = &local_passage_fragment {
+            if let Some(passage) = self.passages.get_mut(fragment) {
+                passage.add_endpoint(&source_url);
+            }
         }
         Ok(())
     }
@@ -867,14 +953,7 @@ impl RootActor {
                     Ok(room
                         .exits
                         .iter()
-                        .map(|exit| {
-                            let passage = if exit.fragment.starts_with("#passage-") {
-                                format!("{}#{}", self.runtime_did, exit.fragment.trim_start_matches('#'))
-                            } else {
-                                exit.fragment.clone()
-                            };
-                            format!("{} -> {passage}", exit.name)
-                        })
+                        .map(|exit| format!("{} -> {}", exit.name, exit.passage_url))
                         .collect::<Vec<_>>()
                         .join("\n"))
                 }
@@ -1251,12 +1330,14 @@ impl RootActor {
         }
     }
 
-    /// Find the room that owns an exit fragment.
+    /// Find the room that owns a locally addressable exit fragment.
     pub fn find_exit(&self, fragment: &str) -> Option<(&str, &RoomExit)> {
         self.entities.values().find_map(|room| {
             room.exits
                 .iter()
-                .find(|exit| exit.fragment == fragment)
+                .find(|exit| {
+                    exit.passage_fragment() == fragment && exit.is_local_passage(&self.runtime_did)
+                })
                 .map(|exit| (room.fragment.as_str(), exit))
         })
     }
@@ -1276,7 +1357,7 @@ impl RootActor {
             .ok_or_else(|| anyhow!("exit not found"))?;
         let did = did.unwrap_or(caller).to_string();
         let direction = exit.name.clone();
-        let exit_actor = format!("{runtime_did}{}", exit.fragment);
+        let exit_actor = exit.passage_url.clone();
         let (parent, text) = match self.room_url(runtime_did, &exit.target) {
             Some(url) => (url, format!("You go {direction}.")),
             None => (
